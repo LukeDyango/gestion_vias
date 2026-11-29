@@ -1,6 +1,7 @@
 package cl.sacyr.gestionvias;
 
 import android.Manifest;
+import android.annotation.SuppressLint;
 import android.app.Activity;
 import android.app.DownloadManager;
 import android.content.ActivityNotFoundException;
@@ -9,22 +10,31 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.graphics.Color;
+import android.graphics.Insets;
 import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
 import android.net.ConnectivityManager;
 import android.net.NetworkCapabilities;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
+import android.os.Handler;
+import android.os.Looper;
 import android.provider.MediaStore;
 import android.util.Base64;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.Window;
+import android.view.WindowInsets;
+import android.view.WindowInsetsController;
+import android.view.WindowManager;
 import android.webkit.CookieManager;
 import android.webkit.GeolocationPermissions;
 import android.webkit.JavascriptInterface;
 import android.webkit.MimeTypeMap;
+import android.webkit.RenderProcessGoneDetail;
 import android.webkit.URLUtil;
 import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
@@ -35,69 +45,86 @@ import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.widget.Button;
 import android.widget.FrameLayout;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import androidx.webkit.WebViewCompat;
+import androidx.webkit.WebViewFeature;
+
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileOutputStream;
+import java.io.InputStream;
 import java.io.OutputStream;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Date;
+import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
 
 /**
- * Envoltorio nativo de la web app Streamlit (Prueba_app3.py).
- * Abre la app publicada a pantalla completa y le da acceso a GPS, cámara,
- * selector de archivos y descargas del teléfono.
+ * App nativa Gestión Vías: abre la web app de Streamlit (Prueba_app3.py) a pantalla completa,
+ * sin barra de navegador ni menús de Streamlit, con pantalla de carga propia y acceso a
+ * GPS, cámara, archivos y descargas.
  */
 public class MainActivity extends Activity {
 
+    private static final int BLUE = Color.parseColor("#0B3B8A");
     private static final int REQ_FILE = 101;
     private static final int REQ_LOCATION = 102;
     private static final int REQ_STORAGE = 103;
 
+    private static final long BUSY_AS_READY_MS = 8_000;   // si la primera carga tarda, mostrar igual
+    private static final long SLOW_HINT_MS = 25_000;
+    private static final long SPLASH_MAX_MS = 120_000;
+
+    private final Handler ui = new Handler(Looper.getMainLooper());
+
     private WebView web;
-    private ProgressBar progress;
+    private View splash;
+    private TextView splashStatus;
+    private ProgressBar busyBar;
+    private TextView banner;
     private View errorView;
+    private View topSpacer;
+    private View bottomSpacer;
+
+    private boolean appReady = false;
     private boolean mainFrameError = false;
+    private String injectJs = "";
+    private String appHost = "";
 
     private ValueCallback<Uri[]> filePathCallback;
     private Uri cameraUri;
-
     private GeolocationPermissions.Callback geoCallback;
     private String geoOrigin;
 
-    private String appHost = "";
+    private final Runnable busyAsReady = this::markReady;
+    private final Runnable slowHint = () -> {
+        if (!appReady) setSplashText("Esto está tardando más de lo normal.\nRevisa tu señal; la app sigue intentando…");
+    };
+    private final Runnable splashMax = this::markReady;
+
+    // ====================================================================== inicio
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        Window w = getWindow();
+        w.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON); // la pantalla no se apaga
+        setupEdgeToEdge(w);
 
         Uri start = Uri.parse(BuildConfig.APP_URL);
         if (start.getHost() != null) appHost = start.getHost().toLowerCase(Locale.ROOT);
+        injectJs = readAsset("gv_inject.js");
 
-        FrameLayout root = new FrameLayout(this);
-        web = new WebView(this);
-        root.addView(web, new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-
-        progress = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
-        progress.setMax(100);
-        root.addView(progress, new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(4), Gravity.TOP));
-
-        errorView = buildErrorView();
-        errorView.setVisibility(View.GONE);
-        root.addView(errorView, new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-
-        setContentView(root);
+        setContentView(buildLayout());
         configureWebView();
 
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q
@@ -105,34 +132,167 @@ public class MainActivity extends Activity {
             requestPermissions(new String[]{Manifest.permission.WRITE_EXTERNAL_STORAGE}, REQ_STORAGE);
         }
 
-        if (savedInstanceState == null || web.restoreState(savedInstanceState) == null) {
-            loadApp();
+        loadApp();
+    }
+
+    private void setupEdgeToEdge(Window w) {
+        w.setStatusBarColor(Color.TRANSPARENT);
+        w.setNavigationBarColor(Color.TRANSPARENT);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            w.setDecorFitsSystemWindows(false);
+            WindowInsetsController c = w.getInsetsController();
+            if (c != null) {
+                c.setSystemBarsAppearance(WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS,
+                        WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
+                                | WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS);
+            }
+        } else {
+            int flags = View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                    | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                    | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) flags |= View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
+            w.getDecorView().setSystemUiVisibility(flags);
         }
     }
 
-    // ------------------------------------------------------------------ WebView
+    private View buildLayout() {
+        FrameLayout outer = new FrameLayout(this);
+        outer.setBackgroundColor(Color.WHITE);
 
+        LinearLayout column = new LinearLayout(this);
+        column.setOrientation(LinearLayout.VERTICAL);
+        outer.addView(column, match());
+
+        topSpacer = new View(this);
+        topSpacer.setBackgroundColor(BLUE);
+        column.addView(topSpacer, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0));
+
+        FrameLayout content = new FrameLayout(this);
+        column.addView(content, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+
+        bottomSpacer = new View(this);
+        // Android 7 no permite íconos oscuros en la barra de navegación: fondo azul para que se vean
+        bottomSpacer.setBackgroundColor(Build.VERSION.SDK_INT >= Build.VERSION_CODES.O ? Color.WHITE : BLUE);
+        column.addView(bottomSpacer, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0));
+
+        web = new WebView(this);
+        web.setBackgroundColor(Color.WHITE);
+        content.addView(web, match());
+
+        busyBar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+        busyBar.setIndeterminate(true);
+        busyBar.setVisibility(View.GONE);
+        FrameLayout.LayoutParams bp = new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(6), Gravity.TOP);
+        bp.topMargin = -dp(1);
+        content.addView(busyBar, bp);
+
+        banner = new TextView(this);
+        banner.setTextColor(Color.WHITE);
+        banner.setTextSize(13);
+        banner.setGravity(Gravity.CENTER);
+        banner.setPadding(dp(12), dp(8), dp(12), dp(8));
+        banner.setBackgroundColor(Color.parseColor("#E65100"));
+        banner.setVisibility(View.GONE);
+        content.addView(banner, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM));
+
+        errorView = buildErrorView();
+        errorView.setVisibility(View.GONE);
+        content.addView(errorView, match());
+
+        splash = buildSplash();
+        outer.addView(splash, match());
+
+        outer.setOnApplyWindowInsetsListener((v, insets) -> {
+            int top, bottom, left, right;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                Insets bars = insets.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
+                Insets ime = insets.getInsets(WindowInsets.Type.ime());
+                top = bars.top;
+                bottom = Math.max(bars.bottom, ime.bottom);
+                left = bars.left;
+                right = bars.right;
+            } else {
+                top = insets.getSystemWindowInsetTop();
+                bottom = insets.getSystemWindowInsetBottom();
+                left = insets.getSystemWindowInsetLeft();
+                right = insets.getSystemWindowInsetRight();
+            }
+            setHeight(topSpacer, top);
+            setHeight(bottomSpacer, bottom);
+            column.setPadding(left, 0, right, 0);
+            return insets;
+        });
+        return outer;
+    }
+
+    private View buildSplash() {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setGravity(Gravity.CENTER);
+        box.setBackgroundColor(BLUE);
+        box.setClickable(true);
+
+        ImageView logo = new ImageView(this);
+        logo.setImageResource(R.drawable.ic_launcher_foreground);
+        box.addView(logo, new LinearLayout.LayoutParams(dp(150), dp(150)));
+
+        TextView title = new TextView(this);
+        title.setText(R.string.app_name);
+        title.setTextColor(Color.WHITE);
+        title.setTextSize(26);
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        title.setGravity(Gravity.CENTER);
+        box.addView(title);
+
+        TextView sub = new TextView(this);
+        sub.setText("EFE · Tramo Malloco – Melipilla");
+        sub.setTextColor(Color.parseColor("#C9D6F0"));
+        sub.setTextSize(14);
+        sub.setGravity(Gravity.CENTER);
+        sub.setPadding(0, dp(4), 0, dp(36));
+        box.addView(sub);
+
+        ProgressBar spin = new ProgressBar(this);
+        spin.setIndeterminate(true);
+        if (spin.getIndeterminateDrawable() != null) spin.getIndeterminateDrawable().setTint(Color.WHITE);
+        box.addView(spin, new LinearLayout.LayoutParams(dp(44), dp(44)));
+
+        splashStatus = new TextView(this);
+        splashStatus.setTextColor(Color.WHITE);
+        splashStatus.setTextSize(14);
+        splashStatus.setGravity(Gravity.CENTER);
+        splashStatus.setPadding(dp(32), dp(18), dp(32), 0);
+        box.addView(splashStatus);
+        return box;
+    }
+
+    // ====================================================================== WebView
+
+    @SuppressLint("SetJavaScriptEnabled")
     private void configureWebView() {
         WebSettings s = web.getSettings();
         s.setJavaScriptEnabled(true);
-        s.setDomStorageEnabled(true);
+        s.setDomStorageEnabled(true);        // borradores y sesión recordada (localStorage)
         s.setDatabaseEnabled(true);
         s.setGeolocationEnabled(true);
         s.setMediaPlaybackRequiresUserGesture(false);
         s.setLoadWithOverviewMode(true);
         s.setUseWideViewPort(true);
-        s.setBuiltInZoomControls(false);
         s.setSupportZoom(false);
+        s.setBuiltInZoomControls(false);
+        s.setTextZoom(100);
         s.setAllowFileAccess(false);
         s.setAllowContentAccess(true);
         s.setCacheMode(WebSettings.LOAD_DEFAULT);
         s.setUserAgentString(s.getUserAgentString() + " GestionViasApp/" + BuildConfig.VERSION_NAME);
+        web.setOverScrollMode(View.OVER_SCROLL_NEVER);
 
         CookieManager cm = CookieManager.getInstance();
         cm.setAcceptCookie(true);
         cm.setAcceptThirdPartyCookies(web, true);
 
-        web.addJavascriptInterface(new BlobBridge(), "AndroidBlob");
+        installBridge();
 
         web.setWebViewClient(new WebViewClient() {
             @Override
@@ -148,6 +308,8 @@ public class MainActivity extends Activity {
             @Override
             public void onPageFinished(WebView view, String url) {
                 if (!mainFrameError) errorView.setVisibility(View.GONE);
+                // Respaldo para WebView antiguos sin inyección al inicio del documento
+                if (!injectJs.isEmpty()) view.evaluateJavascript(injectJs, null);
                 CookieManager.getInstance().flush();
             }
 
@@ -156,17 +318,22 @@ public class MainActivity extends Activity {
                 if (request.isForMainFrame()) {
                     mainFrameError = true;
                     errorView.setVisibility(View.VISIBLE);
+                    hideSplashNow();
                 }
+            }
+
+            @Override
+            public boolean onRenderProcessGone(WebView view, RenderProcessGoneDetail detail) {
+                // El sistema mató el motor web (poca memoria): se reinicia la pantalla limpia.
+                Intent again = new Intent(MainActivity.this, MainActivity.class);
+                again.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK);
+                startActivity(again);
+                finish();
+                return true;
             }
         });
 
         web.setWebChromeClient(new WebChromeClient() {
-            @Override
-            public void onProgressChanged(WebView view, int newProgress) {
-                progress.setProgress(newProgress);
-                progress.setVisibility(newProgress >= 100 ? View.GONE : View.VISIBLE);
-            }
-
             @Override
             public void onGeolocationPermissionsShowPrompt(String origin, GeolocationPermissions.Callback callback) {
                 if (hasLocationPermission()) {
@@ -191,10 +358,123 @@ public class MainActivity extends Activity {
                 handleDownload(url, userAgent, contentDisposition, mimeType));
     }
 
+    /** Canal página → app nativa (estado de carga) y CSS/JS inyectado en cada frame. */
+    @SuppressLint({"AddJavascriptInterface", "RequiresFeature"})
+    private void installBridge() {
+        Set<String> origins = new HashSet<>();
+        origins.add("https://*.streamlit.app");
+        if (!appHost.isEmpty()) origins.add("https://" + appHost);
+
+        boolean listener = false;
+        if (WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) {
+            try {
+                WebViewCompat.addWebMessageListener(web, "GVNative", origins,
+                        (view, message, sourceOrigin, isMainFrame, replyProxy) -> {
+                            String data = message.getData();
+                            if (data != null) onPageState(data);
+                        });
+                listener = true;
+            } catch (Exception ignored) {
+            }
+        }
+        if (!listener) web.addJavascriptInterface(new StateBridge(), "GVNativeJI");
+
+        if (!injectJs.isEmpty() && WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+            try {
+                WebViewCompat.addDocumentStartJavaScript(web, injectJs, origins);
+            } catch (Exception ignored) {
+            }
+        }
+        web.addJavascriptInterface(new BlobBridge(), "AndroidBlob");
+    }
+
+    private class StateBridge {
+        @JavascriptInterface
+        public void postMessage(String state) {
+            ui.post(() -> onPageState(state));
+        }
+    }
+
     private void loadApp() {
+        appReady = false;
         errorView.setVisibility(View.GONE);
+        banner.setVisibility(View.GONE);
+        busyBar.setVisibility(View.GONE);
+        splash.animate().cancel();
+        splash.setAlpha(1f);
+        splash.setVisibility(View.VISIBLE);
+        setSplashText("Conectando…");
+        ui.removeCallbacks(busyAsReady);
+        ui.removeCallbacks(slowHint);
+        ui.removeCallbacks(splashMax);
+        ui.postDelayed(slowHint, SLOW_HINT_MS);
+        ui.postDelayed(splashMax, SPLASH_MAX_MS);
         web.loadUrl(BuildConfig.APP_URL);
     }
+
+    // ====================================================================== estado de carga
+
+    private void onPageState(String state) {
+        switch (state) {
+            case "sleeping":
+                if (!appReady) setSplashText("La app estaba en reposo.\nDespertándola…");
+                break;
+            case "waking":
+                if (!appReady) setSplashText("Despertando el servidor…\nla primera vez del día puede tardar hasta 1 minuto");
+                break;
+            case "loading":
+                if (!appReady) setSplashText("Cargando datos…");
+                break;
+            case "connecting":
+                if (appReady) {
+                    banner.setText("Sin conexión con el servidor · reconectando…\nLo que llevas escrito queda guardado en el teléfono");
+                    banner.setVisibility(View.VISIBLE);
+                } else {
+                    setSplashText("Conectando con el servidor…");
+                }
+                break;
+            case "busy":
+                banner.setVisibility(View.GONE);
+                if (appReady) {
+                    busyBar.setVisibility(View.VISIBLE);
+                } else {
+                    setSplashText("Cargando datos…");
+                    ui.removeCallbacks(busyAsReady);
+                    ui.postDelayed(busyAsReady, BUSY_AS_READY_MS);
+                }
+                break;
+            case "idle":
+                banner.setVisibility(View.GONE);
+                busyBar.setVisibility(View.GONE);
+                markReady();
+                break;
+            default:
+                break;
+        }
+    }
+
+    private void markReady() {
+        ui.removeCallbacks(busyAsReady);
+        ui.removeCallbacks(slowHint);
+        ui.removeCallbacks(splashMax);
+        if (appReady) return;
+        appReady = true;
+        splash.animate().alpha(0f).setDuration(350).withEndAction(() -> splash.setVisibility(View.GONE)).start();
+    }
+
+    private void hideSplashNow() {
+        ui.removeCallbacks(busyAsReady);
+        ui.removeCallbacks(slowHint);
+        ui.removeCallbacks(splashMax);
+        splash.animate().cancel();
+        splash.setVisibility(View.GONE);
+    }
+
+    private void setSplashText(String t) {
+        splashStatus.setText(t);
+    }
+
+    // ====================================================================== enlaces
 
     /** true = la URL se abre fuera de la app. */
     private boolean handleUrl(Uri uri) {
@@ -203,8 +483,7 @@ public class MainActivity extends Activity {
             String host = uri.getHost() == null ? "" : uri.getHost().toLowerCase(Locale.ROOT);
             boolean inApp = host.equals(appHost)
                     || host.endsWith(".streamlit.app") || host.equals("streamlit.app")
-                    || host.endsWith(".streamlit.io") || host.equals("streamlit.io")
-                    || host.endsWith(".streamlitapp.com");
+                    || host.endsWith(".streamlit.io") || host.equals("streamlit.io");
             if (inApp) return false;
             openExternal(new Intent(Intent.ACTION_VIEW, uri));
             return true;
@@ -227,7 +506,7 @@ public class MainActivity extends Activity {
         }
     }
 
-    // ------------------------------------------------------------- Archivos / cámara
+    // ====================================================================== archivos / cámara
 
     private boolean openFileChooser(ValueCallback<Uri[]> callback, WebChromeClient.FileChooserParams params) {
         if (filePathCallback != null) filePathCallback.onReceiveValue(null);
@@ -252,7 +531,7 @@ public class MainActivity extends Activity {
             if (cam != null) extra.add(cam);
         }
 
-        Intent chooser = Intent.createChooser(pick, "Seleccionar archivo");
+        Intent chooser = Intent.createChooser(pick, "Tomar foto o elegir archivo");
         if (!extra.isEmpty()) chooser.putExtra(Intent.EXTRA_INITIAL_INTENTS, extra.toArray(new Intent[0]));
 
         try {
@@ -350,7 +629,7 @@ public class MainActivity extends Activity {
         filePathCallback = null;
     }
 
-    // ------------------------------------------------------------------ Descargas
+    // ====================================================================== descargas
 
     private void handleDownload(String url, String userAgent, String contentDisposition, String mimeType) {
         String fileName = URLUtil.guessFileName(url, contentDisposition, mimeType);
@@ -384,12 +663,12 @@ public class MainActivity extends Activity {
     private class BlobBridge {
         @JavascriptInterface
         public void save(String dataUrl, String fileName) {
-            runOnUiThread(() -> saveDataUrl(dataUrl, fileName));
+            ui.post(() -> saveDataUrl(dataUrl, fileName));
         }
 
         @JavascriptInterface
         public void fail(String msg) {
-            runOnUiThread(() -> toast("No se pudo descargar: " + msg));
+            ui.post(() -> toast("No se pudo descargar: " + msg));
         }
     }
 
@@ -428,7 +707,7 @@ public class MainActivity extends Activity {
         }
     }
 
-    // ---------------------------------------------------------------- Permisos
+    // ====================================================================== permisos
 
     private boolean hasLocationPermission() {
         return checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
@@ -445,23 +724,22 @@ public class MainActivity extends Activity {
         }
     }
 
-    // ---------------------------------------------------------------- Ciclo de vida
+    // ====================================================================== ciclo de vida
 
     @Override
     public void onBackPressed() {
-        if (errorView.getVisibility() == View.VISIBLE) {
-            super.onBackPressed();
-        } else if (web.canGoBack()) {
+        if (errorView.getVisibility() != View.VISIBLE && splash.getVisibility() != View.VISIBLE && web.canGoBack()) {
             web.goBack();
         } else {
-            super.onBackPressed();
+            // Igual que una app nativa: se va al fondo sin cerrar, y al volver sigue donde estaba.
+            moveTaskToBack(true);
         }
     }
 
     @Override
-    protected void onSaveInstanceState(Bundle outState) {
-        super.onSaveInstanceState(outState);
-        web.saveState(outState);
+    protected void onResume() {
+        super.onResume();
+        web.onResume();
     }
 
     @Override
@@ -472,6 +750,7 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        ui.removeCallbacksAndMessages(null);
         if (web != null) {
             web.stopLoading();
             web.destroy();
@@ -479,7 +758,7 @@ public class MainActivity extends Activity {
         super.onDestroy();
     }
 
-    // ---------------------------------------------------------------- UI auxiliar
+    // ====================================================================== auxiliares
 
     private View buildErrorView() {
         LinearLayout box = new LinearLayout(this);
@@ -493,12 +772,12 @@ public class MainActivity extends Activity {
         title.setText("Sin conexión");
         title.setTextSize(22);
         title.setTypeface(Typeface.DEFAULT_BOLD);
-        title.setTextColor(Color.parseColor("#0B3B8A"));
+        title.setTextColor(BLUE);
         title.setGravity(Gravity.CENTER);
         box.addView(title);
 
         TextView msg = new TextView(this);
-        msg.setText("No se pudo cargar la app. Revisa tu señal o datos móviles e intenta de nuevo.");
+        msg.setText("No se pudo cargar la app. Revisa tu señal o datos móviles e intenta de nuevo.\nTus borradores siguen guardados en el teléfono.");
         msg.setTextSize(15);
         msg.setTextColor(Color.DKGRAY);
         msg.setGravity(Gravity.CENTER);
@@ -507,14 +786,18 @@ public class MainActivity extends Activity {
 
         Button retry = new Button(this);
         retry.setText("Reintentar");
+        retry.setTextColor(Color.WHITE);
+        retry.setAllCaps(false);
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(BLUE);
+        bg.setCornerRadius(dp(10));
+        retry.setBackground(bg);
+        retry.setPadding(dp(32), 0, dp(32), 0);
         retry.setOnClickListener(v -> {
-            if (isOnline()) {
-                loadApp();
-            } else {
-                toast("Todavía sin conexión");
-            }
+            if (isOnline()) loadApp();
+            else toast("Todavía sin conexión");
         });
-        box.addView(retry);
+        box.addView(retry, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(48)));
         return box;
     }
 
@@ -523,6 +806,30 @@ public class MainActivity extends Activity {
         if (cm == null) return true;
         NetworkCapabilities nc = cm.getNetworkCapabilities(cm.getActiveNetwork());
         return nc != null && nc.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET);
+    }
+
+    private String readAsset(String name) {
+        try (InputStream in = getAssets().open(name)) {
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            byte[] buf = new byte[8192];
+            int n;
+            while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+            return out.toString("UTF-8");
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    private static FrameLayout.LayoutParams match() {
+        return new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
+    }
+
+    private static void setHeight(View v, int h) {
+        ViewGroup.LayoutParams lp = v.getLayoutParams();
+        if (lp.height != h) {
+            lp.height = h;
+            v.setLayoutParams(lp);
+        }
     }
 
     private int dp(int v) {
