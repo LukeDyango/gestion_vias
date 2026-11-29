@@ -118,13 +118,13 @@ public class MainActivity extends Activity {
         super.onCreate(savedInstanceState);
         Window w = getWindow();
         w.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON); // la pantalla no se apaga
-        setupEdgeToEdge(w);
 
         Uri start = Uri.parse(BuildConfig.APP_URL);
         if (start.getHost() != null) appHost = start.getHost().toLowerCase(Locale.ROOT);
         injectJs = readAsset("gv_inject.js");
 
         setContentView(buildLayout());
+        setupEdgeToEdge(w); // después de setContentView: antes la ventana aún no existe (crash)
         configureWebView();
 
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q
@@ -140,7 +140,7 @@ public class MainActivity extends Activity {
         w.setNavigationBarColor(Color.TRANSPARENT);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             w.setDecorFitsSystemWindows(false);
-            WindowInsetsController c = w.getInsetsController();
+            WindowInsetsController c = w.getDecorView().getWindowInsetsController();
             if (c != null) {
                 c.setSystemBarsAppearance(WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS,
                         WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
