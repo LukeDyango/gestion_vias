@@ -9,3 +9,10 @@ __pycache__/
 reportes_diarios.xlsx
 fotos_reportes/
 ~$*
+
+# Android (APK)
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+android/release.jks

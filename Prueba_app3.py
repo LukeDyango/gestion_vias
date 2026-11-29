@@ -62,7 +62,38 @@ header[data-testid="stHeader"] {background: transparent; height: 0.5rem;}
 .app-header .title { font-weight: 700; font-size: 18px; }
 .app-header .right-icon { font-size: 17px; opacity: .95; }
 
-.st-key-header_row div[data-testid="stHorizontalBlock"] { gap: 0 !important; }
+/* Flecha atrás + barra de título en una sola fila, a la misma altura, en cualquier pantalla */
+.st-key-header_row div[data-testid="stHorizontalBlock"] {
+    gap: 0 !important; flex-wrap: nowrap !important; align-items: stretch !important;
+}
+.st-key-header_row div[data-testid="stHorizontalBlock"] > div[data-testid="stColumn"]:first-child {
+    flex: 0 0 46px !important; width: 46px !important; min-width: 46px !important; max-width: 46px !important;
+}
+.st-key-header_row div[data-testid="stHorizontalBlock"] > div[data-testid="stColumn"]:last-child {
+    flex: 1 1 0 !important; width: auto !important; min-width: 0 !important;
+}
+.st-key-header_row [data-testid="stVerticalBlock"] { gap: 0 !important; }
+.st-key-header_row [data-testid="stElementContainer"], .st-key-header_row .stButton,
+.st-key-header_row [data-testid="stMarkdownContainer"], .st-key-header_row [data-testid="stMarkdown"] {
+    margin: 0 !important; padding: 0 !important; width: 100% !important;
+}
+.st-key-header_row .app-header { margin: 0 !important; }
+.st-key-btn_back button { width: 46px !important; min-height: 46px !important; }
+
+/* Mapa de condición por PK: grilla de chips que aprovecha todo el ancho del celular */
+.st-key-mapa_pk_grid div[data-testid="stHorizontalBlock"] {
+    display: grid !important; grid-template-columns: repeat(auto-fill, minmax(48px, 1fr)) !important;
+    gap: 6px !important; flex-wrap: unset !important;
+}
+.st-key-mapa_pk_grid div[data-testid="stHorizontalBlock"] > div[data-testid="stColumn"] {
+    width: auto !important; min-width: 0 !important; flex: none !important;
+}
+.st-key-mapa_pk_grid [data-testid="stVerticalBlock"], .st-key-mapa_pk_grid [data-testid="stElementContainer"],
+.st-key-mapa_pk_grid .stButton { width: 100% !important; min-width: 0 !important; }
+.st-key-mapa_pk_grid button { width: 100% !important; min-height: 40px !important; border-radius: 10px !important; }
+.mapa-pk-leyenda { display: flex; flex-wrap: wrap; gap: 6px 14px; font-size: 13px; color: #555; margin: 2px 0 10px; }
+.mapa-pk-leyenda span::before { content: ""; display: inline-block; width: 11px; height: 11px;
+    border-radius: 3px; margin-right: 5px; vertical-align: -1px; background: var(--c); }
 .st-key-btn_back button {
     background: #0B3B8A !important; color: white !important; border: none !important;
     border-radius: 14px 0 0 14px !important; font-size: 20px !important; font-weight: 700 !important;
@@ -79,7 +110,6 @@ div.stButton > button, div.stFormSubmitButton > button, div.stDownloadButton > b
     div[data-testid="stHorizontalBlock"] { flex-wrap: wrap; }
     div[data-testid="stHorizontalBlock"] > div[data-testid="stColumn"] { min-width: 100% !important; flex: 1 1 100% !important; }
     .st-key-bottom_nav div[data-testid="stHorizontalBlock"] > div[data-testid="stColumn"] { min-width: 0 !important; flex: 1 1 0 !important; }
-    .st-key-header_row div[data-testid="stHorizontalBlock"] > div[data-testid="stColumn"] { min-width: 0 !important; }
     [class*="st-key-accav_"] div[data-testid="stHorizontalBlock"] { flex-wrap: nowrap !important; }
     [class*="st-key-accav_"] div[data-testid="stHorizontalBlock"] > div[data-testid="stColumn"] { min-width: 0 !important; flex: 1 1 0 !important; }
     [class*="st-key-otbtns_"] div[data-testid="stHorizontalBlock"] { flex-wrap: nowrap !important; }
@@ -2557,6 +2587,14 @@ def elapsed_str(fecha_hora_str: str) -> str:
 def _slug(label: str) -> str:
     return label.replace(" ", "_").replace("(", "").replace(")", "")
 
+def _ir_a(pagina: str, **estado):
+    """Callback de navegación. Cambia de pantalla ANTES de la ejecución que provoca el toque,
+    así cada toque corre la app UNA sola vez (antes: toque -> ejecución -> st.rerun() ->
+    segunda ejecución completa, el doble de espera en el celular)."""
+    for clave, valor in estado.items():
+        st.session_state[clave] = valor
+    st.session_state.page = pagina
+
 def badge(text, kind="info"):
     colors = {"ok": "#198754", "warn": "#E0A458", "bad": "#dc3545", "info": "#0d6efd", "muted": "#6c757d"}
     bg = colors.get(kind, "#0d6efd")
@@ -2574,9 +2612,7 @@ def app_header(title: str, back_page: str | None = None, right_icon: str = ""):
         with st.container(key="header_row"):
             col1, col2 = st.columns([1, 5])
             with col1:
-                if st.button("←", key="btn_back"):
-                    st.session_state.page = back_page
-                    st.rerun()
+                st.button("←", key="btn_back", on_click=_ir_a, args=(back_page,))
             with col2:
                 st.markdown(
                     f"""<div class="app-header header-right">
@@ -2633,9 +2669,7 @@ def bottom_nav(items):
         cols = st.columns(len(items))
         for col, (label, icon) in zip(cols, items):
             with col:
-                if st.button(f"{icon} {label}", key=f"navbtn_{_slug(label)}"):
-                    st.session_state.page = label
-                    st.rerun()
+                st.button(f"{icon} {label}", key=f"navbtn_{_slug(label)}", on_click=_ir_a, args=(label,))
 
 def can_validate(role: str, aviso_row: dict) -> bool:
     if aviso_row["Estado"] in ["Rechazado", "Cerrado", "Validado", "OT creada"]:
@@ -3766,10 +3800,7 @@ def page_generar_reporte():
         f"Se registra en la pantalla **Control de Durmientes** (botón en Inicio). Llevas **{n_colleras}** "
         f"collera(s) guardada(s) el {fecha_reporte:%d/%m/%Y}; se incluirán en el PDF y Excel de este reporte."
     )
-    if st.button("🛤️ Ir a Control de Durmientes", key="btn_ir_control_durmientes"):
-        st.session_state.cd_fecha_mem = fecha_reporte
-        st.session_state.page = "Control Durmientes"
-        st.rerun()
+    st.button("🛤️ Ir a Control de Durmientes", key="btn_ir_control_durmientes", on_click=_ir_a, args=("Control Durmientes",), kwargs={"cd_fecha_mem": fecha_reporte})
 
     st.divider()
     st.markdown("#### 🚜 Equipos")
@@ -3947,12 +3978,7 @@ def page_reporte_guardado():
     st.caption("Esta aplicación es de uso exclusivo para Icafal.")
 
     st.divider()
-    if st.button("🏠 Volver al Inicio", key="btn_volver_inicio_reporte"):
-        st.session_state.last_reporte = None
-        st.session_state.last_reporte_excel = None
-        st.session_state.last_reporte_pdf = None
-        st.session_state.page = "Inicio"
-        st.rerun()
+    st.button("🏠 Volver al Inicio", key="btn_volver_inicio_reporte", on_click=_ir_a, args=("Inicio",), kwargs={"last_reporte": None, "last_reporte_excel": None, "last_reporte_pdf": None})
 
 # =========================================================
 # FLUJO: PERSONAL TERRENO (solo reporte)
@@ -3972,25 +3998,15 @@ def terreno_inicio():
         st.warning(f"🔔 Tienes {' y '.join(partes)}. Revísalos en «Mis Avisos».")
     c1, c2 = st.columns(2)
     with c1:
-        if st.button("➕  Crear Incidencia", key="btn_crear_aviso"):
-            st.session_state.page = "Crear Incidencia"
-            st.rerun()
+        st.button("➕  Crear Incidencia", key="btn_crear_aviso", on_click=_ir_a, args=("Crear Incidencia",))
     with c2:
-        if st.button("📝  Generar Reporte", key="btn_generar_reporte"):
-            st.session_state.page = "Generar Reporte"
-            st.rerun()
+        st.button("📝  Generar Reporte", key="btn_generar_reporte", on_click=_ir_a, args=("Generar Reporte",))
     c3, c4 = st.columns(2)
     with c3:
-        if st.button(f"📋  Mis Avisos · {pend} Pendientes", key="btn_mis_avisos"):
-            st.session_state.page = "Mis Avisos"
-            st.rerun()
+        st.button(f"📋  Mis Avisos · {pend} Pendientes", key="btn_mis_avisos", on_click=_ir_a, args=("Mis Avisos",))
     with c4:
-        if st.button("🛤️  Control de Durmientes", key="btn_control_durmientes_terreno"):
-            st.session_state.page = "Control Durmientes"
-            st.rerun()
-    if st.button("🗂️  Mis Reportes (histórico)", key="btn_mis_reportes"):
-        st.session_state.page = "Mis Reportes"
-        st.rerun()
+        st.button("🛤️  Control de Durmientes", key="btn_control_durmientes_terreno", on_click=_ir_a, args=("Control Durmientes",))
+    st.button("🗂️  Mis Reportes (histórico)", key="btn_mis_reportes", on_click=_ir_a, args=("Mis Reportes",))
 
 def terreno_mis_reportes():
     """Los Reportes Diarios ya enviados por este usuario, leídos desde Google Sheets: quedan
@@ -4019,10 +4035,7 @@ def terreno_mis_reportes():
                     st.caption(f"Grupo Vía {rep['GrupoVia']} · creado {rep.get('FechaCreacion', '')} · "
                                f"SACYR: {sacyr['estado']} · ADI: {adi['estado']}")
                 with colB:
-                    if st.button("Ver ›", key=f"ver_rep_{rid}"):
-                        st.session_state.selected_reporte = rid
-                        st.session_state.page = "Detalle Reporte"
-                        st.rerun()
+                    st.button("Ver ›", key=f"ver_rep_{rid}", on_click=_ir_a, args=("Detalle Reporte",), kwargs={"selected_reporte": rid})
 
 def terreno_detalle_reporte():
     app_header("Detalle Reporte", back_page="Mis Reportes")
@@ -4106,26 +4119,14 @@ def validador_inicio():
     ots_prog = int((st.session_state.ots["EstadoOT"] != "Cerrada").sum()) if not st.session_state.ots.empty else 0
 
     st.markdown("### Bienvenido")
-    if st.button("➕  Crear Aviso", key="btn_crear_aviso"):
-        st.session_state.page = "Crear Aviso"
-        st.rerun()
+    st.button("➕  Crear Aviso", key="btn_crear_aviso", on_click=_ir_a, args=("Crear Aviso",))
     n_por_aprobar = len(avisos_por_aprobar(st.session_state.perfil, dfA)) if not dfA.empty else 0
     etiqueta_backlog = f"ℹ️  Backlog de Avisos\n{pend} Pendientes" + (f" · 🔔 {n_por_aprobar} por aprobar" if n_por_aprobar else "")
-    if st.button(etiqueta_backlog, key="btn_backlog_avisos"):
-        st.session_state.page = "Backlog"
-        st.rerun()
-    if st.button(f"🔧  Backlog de OTs\n{ots_prog} Programadas", key="btn_backlog_ots"):
-        st.session_state.page = "OTs"
-        st.rerun()
-    if st.button("📅  Planificación (Plan vs Ejecutado)", key="btn_planificacion"):
-        st.session_state.page = "Planificación"
-        st.rerun()
-    if st.button("🛤️  Durmientes (Norma NS-01-01-00)", key="btn_durmientes"):
-        st.session_state.page = "Durmientes"
-        st.rerun()
-    if st.button("🗂️  Control de Colleras (administración)", key="btn_control_colleras"):
-        st.session_state.page = "Control Colleras"
-        st.rerun()
+    st.button(etiqueta_backlog, key="btn_backlog_avisos", on_click=_ir_a, args=("Backlog",))
+    st.button(f"🔧  Backlog de OTs\n{ots_prog} Programadas", key="btn_backlog_ots", on_click=_ir_a, args=("OTs",))
+    st.button("📅  Planificación (Plan vs Ejecutado)", key="btn_planificacion", on_click=_ir_a, args=("Planificación",))
+    st.button("🛤️  Durmientes (Norma NS-01-01-00)", key="btn_durmientes", on_click=_ir_a, args=("Durmientes",))
+    st.button("🗂️  Control de Colleras (administración)", key="btn_control_colleras", on_click=_ir_a, args=("Control Colleras",))
     if st.button("📊  Reportes (Demo)", key="btn_reportes"):
         st.info("Próximamente: dashboard de KPIs.")
 
@@ -4313,10 +4314,7 @@ def validador_backlog():
                         render_aviso_row(row)
                     with colB:
                         badge(row["Prioridad"], priority_kind(row["Prioridad"]))
-                        if st.button("Ver ›", key=f"ver_{row['AvisoID']}"):
-                            st.session_state.selected_aviso = row["AvisoID"]
-                            st.session_state.page = "Detalle"
-                            st.rerun()
+                        st.button("Ver ›", key=f"ver_{row['AvisoID']}", on_click=_ir_a, args=("Detalle",), kwargs={"selected_aviso": row["AvisoID"]})
                     if str(row["AvisoID"]) in ids_por_aprobar:
                         acciones_validacion_backlog(str(row["AvisoID"]))
 
@@ -4395,9 +4393,7 @@ def validador_detalle():
         # El detalle es solo para revisar: aprobar, observar y rechazar se hacen desde el Backlog.
         if can_validate(role, row):
             st.info("🔔 Te toca validar este aviso. Revísalo aquí y apruébalo, obsérvalo o recházalo desde el **Backlog**.")
-            if st.button("↩ Volver al Backlog para validar", key="btn_volver_backlog_validar"):
-                st.session_state.page = "Backlog"
-                st.rerun()
+            st.button("↩ Volver al Backlog para validar", key="btn_volver_backlog_validar", on_click=_ir_a, args=("Backlog",))
 
         st.divider()
         st.markdown("## Crear OT")
@@ -4416,9 +4412,7 @@ def validador_detalle():
                     badge(ot_r["EstadoOT"], ESTADO_KIND_OT.get(ot_r["EstadoOT"], "info"))
                 with st.expander(f"📜 Bitácora de {ot_r['OTID']}", expanded=True):
                     mostrar_bitacora_ot(ot_r["OTID"], f"bitav_{ot_r['OTID']}")
-            if st.button("🔧 Ir a Backlog de OTs", key="btn_ir_ots"):
-                st.session_state.page = "OTs"
-                st.rerun()
+            st.button("🔧 Ir a Backlog de OTs", key="btn_ir_ots", on_click=_ir_a, args=("OTs",))
         elif row["Estado"] != "Validado":
             st.info(f"⚠️ Para crear OT, el Aviso debe estar **Validado** (Sacyr → ADI → {rol_final}).")
         else:
@@ -4637,15 +4631,9 @@ def tarjeta_ot(r: dict):
                     st.session_state.ot_form = (ot_id, "cierre")
                     st.rerun()
             with b3:
-                if st.button("🧾 Aviso", key=f"seeav_{ot_id}", width="stretch"):
-                    st.session_state.selected_aviso = r["AvisoID"]
-                    st.session_state.page = "Detalle"
-                    st.rerun()
+                st.button("🧾 Aviso", key=f"seeav_{ot_id}", width="stretch", on_click=_ir_a, args=("Detalle",), kwargs={"selected_aviso": r["AvisoID"]})
         else:
-            if st.button("🧾 Ver aviso", key=f"seeav_{ot_id}"):
-                st.session_state.selected_aviso = r["AvisoID"]
-                st.session_state.page = "Detalle"
-                st.rerun()
+            st.button("🧾 Ver aviso", key=f"seeav_{ot_id}", on_click=_ir_a, args=("Detalle",), kwargs={"selected_aviso": r["AvisoID"]})
         with st.expander(f"📜 Bitácora de {ot_id}"):
             mostrar_bitacora_ot(ot_id, f"bit_{ot_id}")
 
@@ -4867,9 +4855,7 @@ def page_dashboard_durmientes():
     st.altair_chart(grafico_torta, width="stretch")
 
     st.divider()
-    if st.button("🗂️ Ver / editar colleras por PK", key="btn_ir_control_colleras", width="stretch"):
-        st.session_state.page = "Control Colleras"
-        st.rerun()
+    st.button("🗂️ Ver / editar colleras por PK", key="btn_ir_control_colleras", width="stretch", on_click=_ir_a, args=("Control Colleras",))
 
     st.divider()
     st.markdown("#### Mapa de condición por PK")
@@ -4879,17 +4865,20 @@ def page_dashboard_durmientes():
     css_mapa_pk = "".join(
         f".st-key-mapa_pk_{f['PK']} button {{ background:{color[f['Estado KM']]} !important; "
         f"color:#fff !important; border:none !important; padding:4px 0 !important; "
-        f"font-size:11px !important; font-weight:700 !important; }}\n"
+        f"font-size:14px !important; font-weight:700 !important; }}\n"
         for f in filas
     )
     st.markdown(f"<style>{css_mapa_pk}</style>", unsafe_allow_html=True)
-    cols = st.columns(len(filas))
+    st.markdown(
+        "<div class='mapa-pk-leyenda'>" + "".join(
+            f"<span style='--c:{c}'>{n}</span>" for n, c in color.items()) + "</div>",
+        unsafe_allow_html=True,
+    )
+    with st.container(key="mapa_pk_grid"):
+        cols = st.columns(len(filas))
     for col, f in zip(cols, filas):
         with col:
-            if st.button(str(f["PK"]), key=f"mapa_pk_{f['PK']}", help=f"PK {f['PK']} · {f['Estado KM']}"):
-                st.session_state.control_col_pk = f["PK"]
-                st.session_state.page = "Control Colleras"
-                st.rerun()
+            st.button(str(f["PK"]), key=f"mapa_pk_{f['PK']}", help=f"PK {f['PK']} · {f['Estado KM']}", on_click=_ir_a, args=("Control Colleras",), kwargs={"control_col_pk": f["PK"]})
 
     st.divider()
     st.markdown("#### Detalle por PK")
@@ -5061,9 +5050,7 @@ def mostrar_error_amigable(error: Exception):
         if st.button("🔄 Reintentar", key="btn_error_reintentar", width="stretch"):
             st.rerun()
     with c2:
-        if st.button("🏠 Ir al Inicio", key="btn_error_inicio", width="stretch"):
-            st.session_state.page = "Inicio"
-            st.rerun()
+        st.button("🏠 Ir al Inicio", key="btn_error_inicio", width="stretch", on_click=_ir_a, args=("Inicio",))
     with st.expander("Detalle técnico (para el administrador)"):
         st.code(f"{type(error).__name__}: {error}\n\n{detalle}", language=None)
 
