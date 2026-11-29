@@ -78,7 +78,8 @@
     var buttons = document.querySelectorAll('button');
     for (var i = 0; i < buttons.length; i++) {
       var t = text(buttons[i]);
-      if (/back up|wake|get this app/.test(t)) {
+      var tid = String(buttons[i].getAttribute('data-testid') || '');
+      if (/back up|wake|get this app/.test(t) || tid.indexOf('wakeup') === 0) {
         if (Date.now() - wakeClicked > 15000) {
           wakeClicked = Date.now();
           buttons[i].click();

@@ -83,6 +83,8 @@ public class MainActivity extends Activity {
     private static final long BUSY_AS_READY_MS = 8_000;   // si la primera carga tarda, mostrar igual
     private static final long SLOW_HINT_MS = 25_000;
     private static final long SPLASH_MAX_MS = 120_000;
+    private static final long RELOAD_AFTER_BACKGROUND_MS = 30 * 60_000; // media hora fuera de la app
+    private static final long RECONNECT_RELOAD_MS = 20_000;            // reconexión que no prospera
 
     private final Handler ui = new Handler(Looper.getMainLooper());
 
@@ -96,6 +98,8 @@ public class MainActivity extends Activity {
     private View bottomSpacer;
 
     private boolean appReady = false;
+    private String lastState = "";
+    private long pausedAt = 0;
     private boolean mainFrameError = false;
     private String injectJs = "";
     private String appHost = "";
@@ -109,7 +113,18 @@ public class MainActivity extends Activity {
     private final Runnable slowHint = () -> {
         if (!appReady) setSplashText("Esto está tardando más de lo normal.\nRevisa tu señal; la app sigue intentando…");
     };
-    private final Runnable splashMax = this::markReady;
+    private final Runnable splashMax = () -> {
+        // Si la app de Streamlit Cloud sigue despertando, la pantalla de carga se queda:
+        // nunca se muestra la página de "app dormida".
+        if (isWaking()) {
+            ui.postDelayed(this.splashMax, 15_000);
+        } else {
+            markReady();
+        }
+    };
+    private final Runnable reconnectReload = () -> {
+        if ("connecting".equals(lastState) && isOnline()) loadApp();
+    };
 
     // ====================================================================== inicio
 
@@ -430,10 +445,12 @@ public class MainActivity extends Activity {
         splash.animate().cancel();
         splash.setAlpha(1f);
         splash.setVisibility(View.VISIBLE);
-        setSplashText("Conectando…");
+        setSplashText("Inicializando la app…");
+        lastState = "";
         ui.removeCallbacks(busyAsReady);
         ui.removeCallbacks(slowHint);
         ui.removeCallbacks(splashMax);
+        ui.removeCallbacks(reconnectReload);
         ui.postDelayed(slowHint, SLOW_HINT_MS);
         ui.postDelayed(splashMax, SPLASH_MAX_MS);
         web.loadUrl(BuildConfig.APP_URL);
@@ -441,23 +458,38 @@ public class MainActivity extends Activity {
 
     // ====================================================================== estado de carga
 
+    private boolean isWaking() {
+        return "sleeping".equals(lastState) || "waking".equals(lastState);
+    }
+
     private void onPageState(String state) {
+        lastState = state;
+        if (!"connecting".equals(state)) ui.removeCallbacks(reconnectReload);
         switch (state) {
             case "sleeping":
-                if (!appReady) setSplashText("La app estaba en reposo.\nDespertándola…");
-                break;
             case "waking":
-                if (!appReady) setSplashText("Despertando el servidor…\nla primera vez del día puede tardar hasta 1 minuto");
+                if (appReady) {
+                    // Se durmió con la app abierta: se vuelve a la pantalla de carga mientras despierta.
+                    appReady = false;
+                    splash.animate().cancel();
+                    splash.setAlpha(1f);
+                    splash.setVisibility(View.VISIBLE);
+                    banner.setVisibility(View.GONE);
+                    busyBar.setVisibility(View.GONE);
+                }
+                setSplashText("Inicializando la app…\nla primera vez del día puede tardar hasta 1 minuto");
                 break;
             case "loading":
-                if (!appReady) setSplashText("Cargando datos…");
+                if (!appReady) setSplashText("Cargando tus datos…");
                 break;
             case "connecting":
                 if (appReady) {
+                    ui.removeCallbacks(reconnectReload);
+                    ui.postDelayed(reconnectReload, RECONNECT_RELOAD_MS);
                     banner.setText("Sin conexión con el servidor · reconectando…\nLo que llevas escrito queda guardado en el teléfono");
                     banner.setVisibility(View.VISIBLE);
                 } else {
-                    setSplashText("Conectando con el servidor…");
+                    setSplashText("Inicializando la app…");
                 }
                 break;
             case "busy":
@@ -465,7 +497,7 @@ public class MainActivity extends Activity {
                 if (appReady) {
                     busyBar.setVisibility(View.VISIBLE);
                 } else {
-                    setSplashText("Cargando datos…");
+                    setSplashText("Cargando tus datos…");
                     ui.removeCallbacks(busyAsReady);
                     ui.postDelayed(busyAsReady, BUSY_AS_READY_MS);
                 }
@@ -767,11 +799,19 @@ public class MainActivity extends Activity {
     protected void onResume() {
         super.onResume();
         web.onResume();
+        // Tras mucho rato fuera, la sesión de Streamlit probablemente se cerró (o la app se
+        // durmió): se recarga detrás de la pantalla de carga en vez de mostrar una página muerta.
+        if (pausedAt > 0 && appReady && System.currentTimeMillis() - pausedAt > RELOAD_AFTER_BACKGROUND_MS
+                && isOnline()) {
+            loadApp();
+        }
+        pausedAt = 0;
     }
 
     @Override
     protected void onPause() {
         super.onPause();
+        pausedAt = System.currentTimeMillis();
         CookieManager.getInstance().flush();
     }
 
