@@ -133,6 +133,33 @@ public class MainActivity extends Activity {
         }
 
         loadApp();
+        checkWebViewVersion();
+    }
+
+    /** Streamlit necesita un motor web moderno; si el del teléfono es muy viejo, se ofrece actualizarlo. */
+    private void checkWebViewVersion() {
+        try {
+            android.content.pm.PackageInfo wv = WebViewCompat.getCurrentWebViewPackage(this);
+            if (wv == null || wv.versionName == null) return;
+            int major = Integer.parseInt(wv.versionName.split("\\.")[0]);
+            if (major >= 100) return;
+            String pkg = wv.packageName;
+            new android.app.AlertDialog.Builder(this)
+                    .setTitle("Actualiza Android System WebView")
+                    .setMessage("Este teléfono tiene un motor web antiguo (versión " + major
+                            + ") y la app puede no cargar. Actualízalo gratis en Play Store y vuelve a abrir Gestión Vías.")
+                    .setPositiveButton("Actualizar", (d, which) -> {
+                        try {
+                            startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse("market://details?id=" + pkg)));
+                        } catch (ActivityNotFoundException e) {
+                            openExternal(new Intent(Intent.ACTION_VIEW,
+                                    Uri.parse("https://play.google.com/store/apps/details?id=" + pkg)));
+                        }
+                    })
+                    .setNegativeButton("Ahora no", null)
+                    .show();
+        } catch (Exception ignored) {
+        }
     }
 
     private void setupEdgeToEdge(Window w) {
