@@ -46,6 +46,21 @@ jobs:
           emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -no-snapshot
           script: bash .github/scripts/probar_apk.sh
 
+      - name: Mostrar resultado en el log
+        if: always()
+        run: |
+          cd out/test
+          echo "=== INSTALL ==="; cat install.txt
+          echo "=== START ==="; cat start.txt
+          echo "=== PID ==="; cat pid.txt
+          echo "=== CRASH ==="; grep -E "AndroidRuntime|FATAL EXCEPTION" -A40 logcat_completo.txt | head -120
+          echo "=== APP ==="; grep -iE "gestionvias|chromium|Console|WebView" logcat_completo.txt | tail -80
+          for f in pantalla_*.png; do
+            echo "=== PNG $f ==="
+            python3 -c "import base64,sys,zlib;print(base64.b64encode(zlib.compress(open(sys.argv[1],'rb').read(),9)).decode())" "$f"
+            echo "=== END PNG ==="
+          done
+
       - uses: actions/upload-artifact@v4
         if: always()
         with:
