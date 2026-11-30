@@ -1,4 +1,4 @@
-﻿import streamlit as st
+import streamlit as st
 import streamlit.components.v1 as components
 import pandas as pd
 import sqlite3
@@ -17,6 +17,7 @@ import hashlib
 import traceback
 import numbers
 import calendar
+import itertools
 from datetime import datetime, date, timedelta
 from zoneinfo import ZoneInfo
 
@@ -1101,6 +1102,74 @@ def guardar_bloques(bloques: dict) -> bool:
             return False  # sin Sheets, el Excel local es el único registro
     return True
 
+def _reemplazar_reporte_sheets(reporte_id: str, bloques: dict) -> bool:
+    """Reemplaza en Google Sheets TODAS las filas de un ReporteID en cada hoja de `bloques`
+    ({nombre_hoja: filas nuevas, puede ser []}): borra las filas actuales y agrega las
+    nuevas en un solo batchUpdate (Google lo aplica completo o nada; el reporte nunca queda
+    a medio corregir). Las filas a borrar se buscan de nuevo en cada intento, así que
+    reintentar es seguro aunque un intento anterior sí haya llegado a Google."""
+    for intento in range(3):
+        try:
+            sh = _cliente_sheets()
+            if intento:
+                _preparar_hojas_cache.clear()
+            hojas = _preparar_hojas_cache(tuple(bloques))
+            rangos = []
+            for nombre_hoja in bloques:
+                col = get_column_letter(hojas[nombre_hoja][1].index("ReporteID") + 1)
+                rangos.append(f"'{nombre_hoja}'!{col}:{col}")
+            resp = sh.values_batch_get(rangos)
+            borrar, agregar = [], []
+            for (nombre_hoja, filas), vr in zip(bloques.items(), resp.get("valueRanges", [])):
+                ws, header_real = hojas[nombre_hoja]
+                actuales = [i for i, v in enumerate(vr.get("values", []))
+                            if i > 0 and v and str(v[0]).strip() == str(reporte_id)]
+                for i in sorted(actuales, reverse=True):  # de abajo hacia arriba: no se corren los índices
+                    borrar.append({"deleteDimension": {"range": {
+                        "sheetId": ws.id, "dimension": "ROWS", "startIndex": i, "endIndex": i + 1}}})
+                if filas:
+                    agregar.append({"appendCells": {
+                        "sheetId": ws.id,
+                        "rows": [{"values": [_celda_api(v) for v in _fila_por_encabezado(f, REPORTES_SHEETS[nombre_hoja], header_real)]}
+                                 for f in filas],
+                        "fields": "userEnteredValue",
+                    }})
+            sh.batch_update({"requests": borrar + agregar})
+            return True
+        except Exception as error:
+            print(f"[ERROR corrección {reporte_id}] intento {intento + 1}: {type(error).__name__}: {error}", flush=True)
+            time.sleep(1.5 * (intento + 1))
+        finally:
+            _invalidar_cache_sheets()
+    return False
+
+def _reemplazar_filas_excel_local(reporte_id: str, bloques: dict):
+    init_reportes_excel()
+    wb = openpyxl.load_workbook(REPORTES_XLSX_PATH)
+    for nombre_hoja, filas in bloques.items():
+        ws_local = wb[nombre_hoja]
+        header_real = [c.value for c in ws_local[1]]
+        col = header_real.index("ReporteID") + 1
+        for r in range(ws_local.max_row, 1, -1):
+            if str(ws_local.cell(row=r, column=col).value) == str(reporte_id):
+                ws_local.delete_rows(r)
+        for fila in filas:
+            _agregar_fila(ws_local, _fila_por_encabezado(fila, REPORTES_SHEETS[nombre_hoja], header_real))
+    wb.save(REPORTES_XLSX_PATH)
+
+def reemplazar_reporte(reporte_id: str, bloques: dict) -> bool:
+    """Guarda la corrección de un reporte ya enviado (mismo criterio que guardar_bloques:
+    Sheets es la fuente de verdad, el Excel local es solo copia). False si no quedó guardada."""
+    configurado = _sheets_configurado()
+    if configurado and not _reemplazar_reporte_sheets(reporte_id, bloques):
+        return False
+    try:
+        _reemplazar_filas_excel_local(reporte_id, bloques)
+    except Exception:
+        if not configurado:
+            return False
+    return True
+
 def _leer_hoja_df(nombre_hoja: str, fresco: bool = False) -> pd.DataFrame:
     """Lee una hoja completa como DataFrame: desde Google Sheets si está configurado
     (fuente de verdad, sobrevive reinicios), si no desde el Excel local. Con Sheets
@@ -2003,13 +2072,19 @@ def nombre_mes(clave_mes: str) -> str:
     except (ValueError, IndexError):
         return "Sin fecha"
 
-def reportes_del_mes(anio=None, mes=None) -> pd.DataFrame:
-    """Reportes cuya Fecha cae en el mes dado (o todos si no se indica mes)."""
+def reportes_del_mes(anio=None, mes=None, ids=None) -> pd.DataFrame:
+    """Reportes cuya Fecha cae en el mes dado (o todos si no se indica mes), y si se pasa
+    `ids` solo esos ReporteID. Salen ordenados por fecha y cuadrilla (Grupo Vía)."""
     df = _leer_hoja_df("Reportes")
-    clave = _clave_mes(anio, mes)
-    if df.empty or not clave:
+    if df.empty:
         return df
-    return df[df["Fecha"].map(_mes_de) == clave]
+    clave = _clave_mes(anio, mes)
+    if clave:
+        df = df[df["Fecha"].map(_mes_de) == clave]
+    if ids is not None:
+        df = df[df["ReporteID"].astype(str).isin({str(i) for i in ids})]
+    return df.assign(_f=df["Fecha"].map(lambda f: str(_fecha_desde_serial(f) or "")[:10]),
+                     _g=df["GrupoVia"].astype(str)).sort_values(["_f", "_g", "ReporteID"]).drop(columns=["_f", "_g"])
 
 def meses_con_reportes() -> list:
     """['AAAA-MM', …] con reportes, del más reciente al más antiguo."""
@@ -2061,11 +2136,11 @@ def _filas_aprobaciones_periodo(df_rep: pd.DataFrame) -> list:
         filas.append([rep["ReporteID"], str(rep["Fecha"])[:10], rep["GrupoVia"], _texto_aprobacion(sacyr), _texto_aprobacion(adi)])
     return filas
 
-def _filas_respaldo_plano(anio=None, mes=None) -> list:
+def _filas_respaldo_plano(anio=None, mes=None, ids=None) -> list:
     """Arma las filas planas del histórico (una fila por actividad, con Equipo/Materiales/
     Fotos-Observación/Asistencia condensados cada uno en una sola celda), opcionalmente solo
     de un mes según la Fecha del reporte -- compartido entre el Excel y el PDF de respaldo."""
-    df_rep = reportes_del_mes(anio, mes)
+    df_rep = reportes_del_mes(anio, mes, ids)
     if df_rep.empty:
         return []
     df_trab = _leer_hoja_df("Trabajos")
@@ -2125,8 +2200,27 @@ def _hoja_encabezada(wb, titulo: str, columnas: list, filas: list, anchos: list)
         celda.fill = openpyxl.styles.PatternFill("solid", fgColor="0B3B8A")
     _ajustar_anchos_columnas(ws, anchos)
 
-def _construir_respaldo_excel(anio=None, mes=None, con_extras: bool = True) -> bytes | None:
-    filas = _filas_respaldo_plano(anio, mes)
+def excel_desde_tablas(tablas: dict) -> bytes:
+    """.xlsx real con una hoja por tabla ({nombre_hoja: DataFrame}), encabezado azul y
+    columnas separadas. Es lo que se descarga desde las pantallas con tablas: el «CSV» del
+    menú de la tabla de Streamlit abre en Excel todo en una sola columna."""
+    wb = openpyxl.Workbook()
+    wb.remove(wb.active)
+    for nombre, df in tablas.items():
+        df = df.fillna("")
+        _hoja_encabezada(wb, nombre[:31], [str(c) for c in df.columns], df.values.tolist(),
+                         [max(12, min(40, len(str(c)) + 4)) for c in df.columns])
+    buf = io.BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
+
+def boton_excel_tablas(etiqueta: str, tablas: dict, nombre_archivo: str, clave: str):
+    st.download_button(etiqueta, data=excel_desde_tablas(tablas), file_name=nombre_archivo,
+                       mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                       key=clave, width="stretch", on_click="ignore")
+
+def _construir_respaldo_excel(anio=None, mes=None, con_extras: bool = True, ids=None) -> bytes | None:
+    filas = _filas_respaldo_plano(anio, mes, ids)
     if not filas:
         return None
     clave = _clave_mes(anio, mes)
@@ -2141,20 +2235,26 @@ def _construir_respaldo_excel(anio=None, mes=None, con_extras: bool = True) -> b
 
     # Aprobaciones de SACYR y ADI de cada reporte del período (para el Estado de Pago).
     _hoja_encabezada(wb, "Aprobaciones", ["Reporte", "Fecha", "Grupo Vía", "SACYR", "ADI (ITO)"],
-                     _filas_aprobaciones_periodo(reportes_del_mes(anio, mes)), [12, 12, 10, 45, 45])
+                     _filas_aprobaciones_periodo(reportes_del_mes(anio, mes, ids)), [12, 12, 10, 45, 45])
+    ws.auto_filter.ref = ws.dimensions
+    ws.freeze_panes = "A2"
 
     if con_extras:
         # Inspecciones de colleras, en el formato del Excel de control (filtradas por mes si corresponde).
         df_insp = _leer_hoja_df("InspeccionColleras")
         if not df_insp.empty and clave:
             df_insp = df_insp[df_insp["Fecha"].map(_mes_de) == clave]
+        if not df_insp.empty and ids is not None:
+            df_insp = df_insp[df_insp["ReporteID"].astype(str).isin({str(i) for i in ids})]
         if not df_insp.empty:
             hoja_excel_durmientes(wb, colleras_desde_inspecciones(df_insp), con_reporte=True)
 
         # OTs y su bitácora (qué pasó, qué se hizo, qué queda pendiente en cada paso).
         df_ots = st.session_state.get("ots", pd.DataFrame())
         df_bit = _leer_hoja_df("OTHistorial")
-        if clave:
+        if ids is not None:  # selección de reportes: las OTs no cuelgan de un reporte, no se incluyen
+            df_ots, df_bit = df_ots.iloc[0:0], df_bit.iloc[0:0]
+        elif clave:
             if not df_ots.empty:
                 df_ots = df_ots[df_ots["FechaProgramada"].map(_mes_de) == clave]
             if not df_bit.empty:
@@ -2170,14 +2270,14 @@ def _construir_respaldo_excel(anio=None, mes=None, con_extras: bool = True) -> b
     wb.save(buf)
     return buf.getvalue()
 
-def generar_respaldo_plano(anio=None, mes=None) -> bytes | None:
+def generar_respaldo_plano(anio=None, mes=None, ids=None) -> bytes | None:
     """Resumen legible del histórico en Excel (todo, o solo un mes según la Fecha del
     reporte). El libro maestro sigue normalizado en hojas separadas para Power BI; esto es una
     vista aparte para leer rápido. Se valida antes de entregarlo: si sale inválido, se
     regenera sin las hojas de durmientes y OTs."""
     for con_extras in (True, False):
         try:
-            datos = _construir_respaldo_excel(anio, mes, con_extras)
+            datos = _construir_respaldo_excel(anio, mes, con_extras, ids)
         except Exception as error:
             print(f"[ERROR Excel histórico] extras={con_extras}: {type(error).__name__}: {error}", flush=True)
             continue
@@ -2185,10 +2285,11 @@ def generar_respaldo_plano(anio=None, mes=None) -> bytes | None:
             return datos
     raise RuntimeError("No se pudo generar un Excel válido del histórico.")
 
-def generar_respaldo_pdf(anio=None, mes=None) -> bytes | None:
+def generar_respaldo_pdf(anio=None, mes=None, ids=None) -> bytes | None:
     """Misma información que generar_respaldo_plano() pero en PDF (apaisado, para que
-    quepan las 16 columnas), más la tabla de aprobaciones de SACYR y ADI al final."""
-    filas = _filas_respaldo_plano(anio, mes)
+    quepan las 16 columnas), organizada por fecha y, dentro de cada fecha, por cuadrilla
+    (Grupo Vía), más la tabla de aprobaciones de SACYR y ADI al final."""
+    filas = _filas_respaldo_plano(anio, mes, ids)
     if not filas:
         return None
     clave = _clave_mes(anio, mes)
@@ -2215,13 +2316,25 @@ def generar_respaldo_pdf(anio=None, mes=None) -> bytes | None:
         banner,
         Spacer(1, 8),
         Paragraph(f"{len(filas)} actividades registradas · Generado {ahora().strftime('%d-%m-%Y %H:%M')}", estilo_sub),
-        Spacer(1, 10),
-        _tabla_pdf(FLAT_HEADERS, filas, anchos),
+        Spacer(1, 6),
+    ]
+    estilo_fecha = ParagraphStyle("fecha_resp", fontName="Helvetica-Bold", fontSize=11, textColor=colors.HexColor("#0B3B8A"), spaceBefore=8)
+    estilo_grupo = ParagraphStyle("grupo_resp", fontName="Helvetica-Bold", fontSize=9, textColor=colors.HexColor("#3D7DD9"), spaceBefore=4)
+    fecha_ant = None
+    for (fecha_txt, grupo), tramo in itertools.groupby(
+            filas, key=lambda f: (str(_fecha_desde_serial(f[2]) or "")[:10], str(f[0]))):
+        if fecha_txt != fecha_ant:
+            el.append(Paragraph(f"Fecha: {xml_escape(fecha_txt or 'Sin fecha')}", estilo_fecha))
+            fecha_ant = fecha_txt
+        el.append(Paragraph(f"Cuadrilla {xml_escape(grupo)}", estilo_grupo))
+        el.append(Spacer(1, 3))
+        el.append(_tabla_pdf(FLAT_HEADERS, list(tramo), anchos))
+    el += [
         Spacer(1, 14),
         Paragraph("<b>Aprobaciones SACYR y ADI (ITO)</b>", ParagraphStyle("t_ap", fontName="Helvetica-Bold", fontSize=10)),
         Spacer(1, 4),
         _tabla_pdf(["Reporte", "Fecha", "Grupo Vía", "SACYR", "ADI (ITO)"],
-                   _filas_aprobaciones_periodo(reportes_del_mes(anio, mes)), [70, 70, 60, 252, 252]),
+                   _filas_aprobaciones_periodo(reportes_del_mes(anio, mes, ids)), [70, 70, 60, 252, 252]),
     ]
 
     def _pie(c, d):
@@ -2235,14 +2348,14 @@ def generar_respaldo_pdf(anio=None, mes=None) -> bytes | None:
     doc.build(el, onFirstPage=_pie, onLaterPages=_pie)
     return buf.getvalue()
 
-def generar_respaldo_fotos_zip(anio=None, mes=None) -> bytes | None:
+def generar_respaldo_fotos_zip(anio=None, mes=None, ids=None) -> bytes | None:
     """ZIP con las fotos del histórico (todo o un mes), una carpeta por ReporteID. Las fotos
     que ya no están en el disco local (reinicio de Streamlit Cloud) se recuperan desde Sheets."""
     df_fot = _leer_hoja_df("Fotos")
     if df_fot.empty:
         return None
-    if _clave_mes(anio, mes):
-        ids_mes = set(reportes_del_mes(anio, mes)["ReporteID"].astype(str))
+    if _clave_mes(anio, mes) or ids is not None:
+        ids_mes = set(reportes_del_mes(anio, mes, ids)["ReporteID"].astype(str))
         df_fot = df_fot[df_fot["ReporteID"].astype(str).isin(ids_mes)]
     registros = [(str(f["ReporteID"]), str(f["NombreArchivo"]), f.get("RutaArchivo")) for _, f in df_fot.iterrows()]
     _restaurar_fotos_desde_sheets([(rid, nombre) for rid, nombre, _ in registros])
@@ -2255,6 +2368,44 @@ def generar_respaldo_fotos_zip(anio=None, mes=None) -> bytes | None:
                 zf.write(ruta, arcname=f"{rid}/{nombre}")
                 n += 1
     return buf.getvalue() if n else None
+
+def preparar_paquete_respaldo(anio=None, mes=None, ids=None) -> dict:
+    """Excel, PDF y ZIP de fotos del período o de los reportes `ids`. Cada archivo se genera
+    por separado: si uno falla (p.ej. el Excel con muchos reportes) los otros se entregan igual
+    y el motivo queda en «errores», en vez de que el botón desaparezca sin explicación."""
+    paquete = {"excel": None, "pdf": None, "zip": None, "errores": []}
+    for clave, nombre, generador in (("excel", "Excel", generar_respaldo_plano), ("pdf", "PDF", generar_respaldo_pdf),
+                                     ("zip", "Fotos", generar_respaldo_fotos_zip)):
+        try:
+            paquete[clave] = generador(anio, mes, ids)
+        except Exception as error:
+            print(f"[ERROR descarga {nombre}] {type(error).__name__}: {error}", flush=True)
+            paquete["errores"].append(f"{nombre}: {type(error).__name__}: {error}")
+    return paquete
+
+def mostrar_botones_respaldo(paquete: dict, clave: str):
+    """Botones Excel / PDF / Fotos de un paquete de preparar_paquete_respaldo(). paquete debe
+    traer «archivos» = (nombre xlsx, nombre pdf, nombre zip)."""
+    for error in paquete.get("errores", []):
+        st.error(f"No se pudo generar → {error}")
+    if not (paquete["excel"] or paquete["pdf"] or paquete["zip"]) and not paquete.get("errores"):
+        st.info("No hay Reportes Diarios en esta selección.")
+    col_excel, col_pdf, col_fotos = st.columns(3)
+    with col_excel:
+        if paquete["excel"]:
+            st.download_button("💾  Excel", data=paquete["excel"], file_name=paquete["archivos"][0],
+                               mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                               key=f"{clave}_excel", width="stretch", on_click="ignore")
+    with col_pdf:
+        if paquete["pdf"]:
+            st.download_button("📄  PDF", data=paquete["pdf"], file_name=paquete["archivos"][1],
+                               mime="application/pdf", key=f"{clave}_pdf", width="stretch", on_click="ignore")
+    with col_fotos:
+        if paquete["zip"]:
+            st.download_button("🖼️  Fotos (ZIP)", data=paquete["zip"], file_name=paquete["archivos"][2],
+                               mime="application/zip", key=f"{clave}_fotos", width="stretch", on_click="ignore")
+        elif not paquete.get("errores"):
+            st.caption("Sin fotos disponibles en esta selección.")
 
 def resumen_desde_historico(reporte_id: str) -> dict | None:
     """Arma el mismo 'resumen' que produce guardar_reporte(), pero leyendo un reporte ya
@@ -2401,22 +2552,43 @@ def mostrar_detalle_reporte_diario(reporte_id: str):
     if st.button("📄 Preparar Excel y PDF", key=f"btn_prep_docs_{reporte_id}", width="stretch"):
         with st.spinner("Generando documentos..."):
             resumen = resumen_desde_historico(reporte_id)
-            st.session_state[clave_docs] = generar_documentos_reporte(resumen) if resumen else None
+            docs = {"excel": None, "pdf": None, "errores": []}
+            if resumen is None:
+                docs["errores"].append("no se encontró el reporte en el histórico")
+            else:
+                # Por separado: si el Excel falla, el PDF se entrega igual y se ve el motivo.
+                for clave, generador in (("excel", lambda r: _excel_validado(generar_excel_reporte, r)),
+                                         ("pdf", generar_pdf_reporte)):
+                    try:
+                        docs[clave] = generador(resumen)
+                    except Exception as error:
+                        if clave == "pdf":
+                            try:
+                                docs[clave] = generar_pdf_reporte({**resumen, "fotos": []})
+                                continue
+                            except Exception as error_sin_fotos:
+                                error = error_sin_fotos
+                        print(f"[ERROR {clave} reporte {reporte_id}] {type(error).__name__}: {error}", flush=True)
+                        docs["errores"].append(f"{clave.upper()}: {type(error).__name__}: {error}")
+            st.session_state[clave_docs] = docs
     docs = st.session_state.get(clave_docs)
-    if docs:
-        excel_bytes, pdf_bytes = docs
+    if isinstance(docs, dict):
+        for error in docs["errores"]:
+            st.error(f"No se pudo generar → {error}")
         d1, d2 = st.columns(2)
         with d1:
-            st.download_button(
-                "⬇️ Excel", data=excel_bytes, file_name=f"Reporte_{reporte_id}.xlsx",
-                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                key=f"btn_dl_excel_{reporte_id}", width="stretch",
-            )
+            if docs["excel"]:
+                st.download_button(
+                    "⬇️ Excel", data=docs["excel"], file_name=f"Reporte_{reporte_id}.xlsx",
+                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    key=f"btn_dl_excel_{reporte_id}", width="stretch", on_click="ignore",
+                )
         with d2:
-            st.download_button(
-                "⬇️ PDF", data=pdf_bytes, file_name=f"Reporte_{reporte_id}.pdf", mime="application/pdf",
-                key=f"btn_dl_pdf_{reporte_id}", width="stretch",
-            )
+            if docs["pdf"]:
+                st.download_button(
+                    "⬇️ PDF", data=docs["pdf"], file_name=f"Reporte_{reporte_id}.pdf", mime="application/pdf",
+                    key=f"btn_dl_pdf_{reporte_id}", width="stretch", on_click="ignore",
+                )
 
 # -------------------------
 # Perfiles / roles
@@ -2801,15 +2973,19 @@ def _desde_json(valor):
 def _foto_borradores() -> dict:
     """Todo lo que todavía no está en Google Sheets, para copiarlo al navegador."""
     ss = st.session_state
+    # Durante una corrección el formulario tiene el reporte ya enviado: el borrador que se
+    # copia al celular es el reporte nuevo apartado (si la página se cae, se vuelve a él).
+    form = ss.get("_borrador_nuevo") if ss.get("corr") else ss
+    form = form or {}
     return _a_json({
-        "page": ss.get("page"),
+        "page": "Mis Reportes" if ss.get("page") == "Corregir Reporte" else ss.get("page"),
         "guardado": now_str(),
         "reporte": {
-            "trabajos": ss.get("reporte_trabajos", []),
-            "equipos_catalogo": ss.get("reporte_equipos_catalogo", {}),
-            "equipos_otros": ss.get("reporte_equipos_otros", []),
-            "materiales": ss.get("reporte_materiales", []),
-            "asistencia": ss.get("reporte_asistencia", []),
+            "trabajos": form.get("reporte_trabajos") or [],
+            "equipos_catalogo": form.get("reporte_equipos_catalogo") or {},
+            "equipos_otros": form.get("reporte_equipos_otros") or [],
+            "materiales": form.get("reporte_materiales") or [],
+            "asistencia": form.get("reporte_asistencia") or [],
             "ubicacion_gps": ss.get("rep_ubicacion_gps", ""),
             "campos": {c: ss.get(f"{c}_mem") for c in CAMPOS_REPORTE_MEM},
         },
@@ -3115,7 +3291,7 @@ def mostrar_adjunto_aviso(row):
     elif nombre.lower().endswith(".pdf"):
         with open(ruta, "rb") as f:
             st.download_button(f"📎 Descargar adjunto ({nombre[4:] if nombre.startswith('adj_') else nombre})",
-                               data=f.read(), file_name=nombre, mime="application/pdf", key=f"adj_{aviso_id}")
+                               data=f.read(), file_name=nombre, mime="application/pdf", key=f"adj_{aviso_id}", on_click="ignore")
     else:
         st.image(ruta, caption="📎 Adjunto", width="stretch")
 
@@ -3485,11 +3661,11 @@ def page_control_durmientes_terreno():
         d1, d2 = st.columns(2)
         with d1:
             st.download_button("📄 PDF", data=ficha[0], file_name=f"Ficha_Durmientes_PK{pk}_{_cd_fecha_str()}.pdf",
-                               mime="application/pdf", key="cd_descargar_pdf", width="stretch")
+                               mime="application/pdf", key="cd_descargar_pdf", width="stretch", on_click="ignore")
         with d2:
             st.download_button("📊 Excel", data=ficha[1], file_name=f"Ficha_Durmientes_PK{pk}_{_cd_fecha_str()}.xlsx",
                                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                               key="cd_descargar_excel", width="stretch")
+                               key="cd_descargar_excel", width="stretch", on_click="ignore")
 
 def render_equipos_section():
     st.caption("Marca los equipos utilizados durante la jornada e indica la cantidad.")
@@ -3658,6 +3834,48 @@ def resumen_collera(collera: dict, secuencia: list) -> dict:
             "ubicacion": collera["Ubicacion"], "secuencia": list(secuencia),
             **evaluar_secuencia(secuencia, collera["Ubicacion"])}
 
+def _guardar_fotos_subidas(reporte_id: str, fotos_subidas, prefijo: str = "foto") -> list:
+    """Guarda en el disco las fotos subidas de un reporte y devuelve [(nombre, ruta)].
+    Nombres «{prefijo}_01.jpg», «{prefijo}_02.jpg»... (la corrección de un reporte usa otro
+    prefijo para no repetir el nombre de una foto anterior ya respaldada en FotosData)."""
+    fotos_guardadas = []
+    if not fotos_subidas:
+        return fotos_guardadas
+    carpeta_fotos = os.path.join(FOTOS_DIR, reporte_id)
+    os.makedirs(carpeta_fotos, exist_ok=True)
+    for idx, foto in enumerate(fotos_subidas, start=1):
+        nombre_final = f"{prefijo}_{idx:02d}.jpg"
+        ruta = os.path.join(carpeta_fotos, nombre_final)
+        try:
+            # Normaliza a JPEG estándar: los celulares suelen entregar formatos
+            # (MPO, HEIC, etc.) que PIL abre pero openpyxl no sabe incrustar al guardar.
+            # Se achica a FOTO_MAX_LADO para que el respaldo en Sheets sea liviano.
+            img = PILImage.open(foto)
+            img = ImageOps.exif_transpose(img)
+            img = img.convert("RGB")
+            img.thumbnail((FOTO_MAX_LADO, FOTO_MAX_LADO))
+            img.save(ruta, format="JPEG", quality=FOTO_CALIDAD, optimize=True)
+        except Exception:
+            nombre_final = foto.name if prefijo == "foto" else f"{prefijo}_{idx:02d}_{foto.name}"
+            ruta = os.path.join(carpeta_fotos, nombre_final)
+            with open(ruta, "wb") as f:
+                f.write(foto.getbuffer())
+        fotos_guardadas.append((nombre_final, ruta))
+    return fotos_guardadas
+
+def texto_resumen_reporte(resumen: dict) -> str:
+    """Descripción del aviso ligado a un Reporte Diario."""
+    texto_colleras = ""
+    if resumen.get("colleras"):
+        n_no = sum(1 for c in resumen["colleras"] if c["estado_general"] in ESTADOS_NO_CUMPLE)
+        texto_colleras = f" {len(resumen['colleras'])} collera(s) inspeccionada(s), {n_no} no cumple(n) la norma."
+    return (
+        f"Reporte Diario {resumen['reporte_id']} · {resumen['fecha']} · {len(resumen['trabajos'])} actividad(es), "
+        f"{len(resumen['equipos'])} equipo(s), {len(resumen['materiales'])} material(es), "
+        f"{len(resumen['asistencia'])} trabajador(es) en asistencia, {resumen['total_hh']:.0f} HH totales."
+        + texto_colleras
+    )
+
 def guardar_reporte(grupo_via, fecha_reporte, ubicacion, observaciones, fotos_subidas):
     trabajos = st.session_state.reporte_trabajos
     if not trabajos:
@@ -3691,28 +3909,7 @@ def guardar_reporte(grupo_via, fecha_reporte, ubicacion, observaciones, fotos_su
         for a in st.session_state.reporte_asistencia
     ]
 
-    fotos_guardadas = []
-    if fotos_subidas:
-        carpeta_fotos = os.path.join(FOTOS_DIR, reporte_id)
-        os.makedirs(carpeta_fotos, exist_ok=True)
-        for idx, foto in enumerate(fotos_subidas, start=1):
-            nombre_final = f"foto_{idx:02d}.jpg"
-            ruta = os.path.join(carpeta_fotos, nombre_final)
-            try:
-                # Normaliza a JPEG estándar: los celulares suelen entregar formatos
-                # (MPO, HEIC, etc.) que PIL abre pero openpyxl no sabe incrustar al guardar.
-                # Se achica a FOTO_MAX_LADO para que el respaldo en Sheets sea liviano.
-                img = PILImage.open(foto)
-                img = ImageOps.exif_transpose(img)
-                img = img.convert("RGB")
-                img.thumbnail((FOTO_MAX_LADO, FOTO_MAX_LADO))
-                img.save(ruta, format="JPEG", quality=FOTO_CALIDAD, optimize=True)
-            except Exception:
-                nombre_final = foto.name
-                ruta = os.path.join(carpeta_fotos, nombre_final)
-                with open(ruta, "wb") as f:
-                    f.write(foto.getbuffer())
-            fotos_guardadas.append((nombre_final, ruta))
+    fotos_guardadas = _guardar_fotos_subidas(reporte_id, fotos_subidas)
     fotos_rows = [[reporte_id, nombre, ruta] for nombre, ruta in fotos_guardadas]
 
     guardado = guardar_bloques({
@@ -3738,16 +3935,7 @@ def guardar_reporte(grupo_via, fecha_reporte, ubicacion, observaciones, fotos_su
         "total_hh": sum(t["hh"] for t in trabajos_calc),
     }
 
-    texto_colleras = ""
-    if resumen["colleras"]:
-        n_no = sum(1 for c in resumen["colleras"] if c["estado_general"] in ESTADOS_NO_CUMPLE)
-        texto_colleras = f" {len(resumen['colleras'])} collera(s) inspeccionada(s), {n_no} no cumple(n) la norma."
-    resumen_texto = (
-        f"Reporte Diario {reporte_id} · {fecha_str} · {len(trabajos_calc)} actividad(es), "
-        f"{len(resumen['equipos'])} equipo(s), {len(resumen['materiales'])} material(es), "
-        f"{len(resumen['asistencia'])} trabajador(es) en asistencia, {resumen['total_hh']:.0f} HH totales."
-        + texto_colleras
-    )
+    resumen_texto = texto_resumen_reporte(resumen)
     # El reporte YA quedó guardado en Sheets: si algo de aquí en adelante falla, no se debe
     # mostrar como error (el jefe de grupo lo guardaría de nuevo y quedaría duplicado).
     try:
@@ -3953,13 +4141,13 @@ def page_reporte_guardado():
                 "⬇️ Descargar Excel", data=st.session_state.last_reporte_excel,
                 file_name=f"Reporte_{resumen['reporte_id']}.xlsx",
                 mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                key="btn_descargar_excel", width="stretch",
+                key="btn_descargar_excel", width="stretch", on_click="ignore",
             )
         with dl2:
             st.download_button(
                 "⬇️ Descargar PDF", data=st.session_state.last_reporte_pdf,
                 file_name=f"Reporte_{resumen['reporte_id']}.pdf", mime="application/pdf",
-                key="btn_descargar_pdf", width="stretch",
+                key="btn_descargar_pdf", width="stretch", on_click="ignore",
             )
 
         st.divider()
@@ -3995,7 +4183,8 @@ def terreno_inicio():
     st.markdown("### Bienvenido")
     if n_obs or n_rech:
         partes = ([f"**{n_obs}** observado(s)"] if n_obs else []) + ([f"**{n_rech}** rechazado(s)"] if n_rech else [])
-        st.warning(f"🔔 Tienes {' y '.join(partes)}. Revísalos en «Mis Avisos».")
+        st.warning(f"🔔 Tienes {' y '.join(partes)}. Revísalos en «Mis Avisos»; los Reportes Diarios "
+                   "se corrigen en «Mis Reportes» (botón ✏️).")
     c1, c2 = st.columns(2)
     with c1:
         st.button("➕  Crear Incidencia", key="btn_crear_aviso", on_click=_ir_a, args=("Crear Incidencia",))
@@ -4020,7 +4209,16 @@ def terreno_mis_reportes():
         return
     mios = mios.sort_values(["Fecha", "ReporteID"], ascending=False, key=lambda s: s.astype(str))
     mios = mios.assign(_mes=mios["Fecha"].map(_mes_de))
-    st.caption(f"{len(mios)} reporte(s) enviados.")
+    mensaje = st.session_state.pop("mis_reportes_mensaje", None)
+    if mensaje:
+        st.success(mensaje)
+    estados = {str(r): (aviso_de_reporte(r) or {}).get("Estado") for r in mios["ReporteID"]}
+    a_corregir = [r for r, e in estados.items() if e in ("Observado", "Rechazado")]
+    if a_corregir:
+        st.warning(f"🔔 Tienes {len(a_corregir)} reporte(s) observado(s) o rechazado(s) para corregir: "
+                   + ", ".join(a_corregir))
+    st.caption(f"{len(mios)} reporte(s) enviados. Puedes corregir un reporte mientras SACYR no lo apruebe, "
+               "o cuando te lo observen o rechacen.")
     # Agrupados por mes (según la Fecha del reporte; vale también para los ya guardados),
     # el más reciente abierto.
     for i, mes in enumerate(sorted(mios["_mes"].unique(), reverse=True)):
@@ -4034,8 +4232,17 @@ def terreno_mis_reportes():
                     sacyr, adi = aprobaciones_de_reporte(rid)
                     st.caption(f"Grupo Vía {rep['GrupoVia']} · creado {rep.get('FechaCreacion', '')} · "
                                f"SACYR: {sacyr['estado']} · ADI: {adi['estado']}")
+                    if estados.get(rid) in ("Observado", "Rechazado"):
+                        aviso = aviso_de_reporte(rid) or {}
+                        obs = next((o for o in (str(_limpiar_valor(aviso.get(c)) or "").strip()
+                                                for c in ("ObsSacyr", "ObsADI", "ObsEFE", "ObsSubcontrato")) if o), "")
+                        st.caption(f"{'🟨 Observado' if estados[rid] == 'Observado' else '⛔ Rechazado'}"
+                                   + (f": {obs}" if obs else ""))
                 with colB:
                     st.button("Ver ›", key=f"ver_rep_{rid}", on_click=_ir_a, args=("Detalle Reporte",), kwargs={"selected_reporte": rid})
+                    if motivo_bloqueo_correccion(aviso_de_reporte(rid)) is None:
+                        if st.button("✏️", key=f"corr_rep_{rid}", help="Corregir este reporte"):
+                            abrir_correccion(rid)
 
 def terreno_detalle_reporte():
     app_header("Detalle Reporte", back_page="Mis Reportes")
@@ -4044,7 +4251,338 @@ def terreno_detalle_reporte():
     if not reporte_id:
         st.info("Selecciona un reporte desde Mis Reportes.")
         return
+    aviso = aviso_de_reporte(reporte_id)
+    motivo = motivo_bloqueo_correccion(aviso)
+    if motivo:
+        st.caption(f"🔒 No se puede corregir: {motivo}.")
+    elif st.button("✏️ Corregir este reporte", key=f"btn_corregir_det_{reporte_id}", width="stretch"):
+        abrir_correccion(reporte_id)
     mostrar_detalle_reporte_diario(reporte_id)
+
+# -------------------------
+# Corrección de Reportes Diarios (Personal Terreno)
+# El jefe de grupo puede corregir un reporte que envió mientras SACYR no lo haya aprobado, o
+# cuando se lo observan o rechazan. Se reutiliza el mismo formulario de «Generar Reporte»:
+# lo que tuviera a medio llenar de un reporte nuevo se aparta y se repone al terminar.
+# Al guardar, el reporte conserva su número (RPT-xxxxx), sus filas se reemplazan en Sheets
+# y su aviso vuelve a validación desde SACYR (las aprobaciones anteriores se borran: los
+# datos cambiaron y hay que volver a revisarlos).
+# -------------------------
+CLAVES_FORM_REPORTE = ("reporte_trabajos", "reporte_equipos_catalogo", "reporte_equipos_otros",
+                       "reporte_materiales", "reporte_asistencia")
+CLAVES_WIDGETS_CORRECCION = ("corr_grupo_via", "corr_fecha", "corr_ubicacion", "corr_observaciones")
+HOJAS_REPORTE = ("Reportes", "Trabajos", "Equipos", "Materiales", "Asistencia", "Fotos")
+
+def aviso_de_reporte(reporte_id: str, avisos: pd.DataFrame | None = None) -> dict | None:
+    avisos = st.session_state.get("avisos") if avisos is None else avisos
+    if avisos is None or avisos.empty or "ReporteID" not in avisos.columns:
+        return None
+    coincide = avisos[avisos["ReporteID"].astype(str) == str(reporte_id)]
+    return coincide.iloc[-1].to_dict() if not coincide.empty else None
+
+def motivo_bloqueo_correccion(aviso: dict | None) -> str | None:
+    """None si el Reporte Diario se puede corregir; si no, el motivo para mostrar."""
+    if aviso is None:
+        return None
+    estado = str(aviso.get("Estado") or "")
+    if estado in ("Observado", "Rechazado"):
+        return None
+    if estado in ("Validado", "OT creada", "Cerrado"):
+        return "ya terminó su validación"
+    if _a_bool(aviso.get("AprobadoSacyr")) or _a_bool(aviso.get("AprobadoADI")):
+        return "SACYR ya lo aprobó. Si tiene un error, pide que lo observen y podrás corregirlo"
+    return None
+
+def _fecha_de_texto(valor) -> date:
+    try:
+        return date.fromisoformat(str(_fecha_desde_serial(valor))[:10])
+    except ValueError:
+        return ahora().date()
+
+def abrir_correccion(reporte_id: str):
+    """Carga un reporte ya enviado en el formulario y abre la pantalla de corrección."""
+    _invalidar_cache_sheets()  # se corrige sobre lo último guardado, no sobre la caché
+    df_rep = _leer_hoja_df("Reportes")
+    fila = df_rep[df_rep["ReporteID"].astype(str) == str(reporte_id)] if not df_rep.empty else df_rep
+    if fila.empty:
+        st.error("No se encontró el reporte en el histórico.")
+        return
+    rep = fila.iloc[0]
+    if str(rep.get("Usuario")) != str(st.session_state.usuario):
+        st.error("Solo quien envió el reporte puede corregirlo.")
+        return
+
+    def _de(nombre_hoja):
+        df = _leer_hoja_df(nombre_hoja)
+        return df[df["ReporteID"].astype(str) == str(reporte_id)] if not df.empty else df
+
+    def _txt(v):
+        v = _limpiar_valor(v)
+        return "" if v is None else str(v).strip()
+
+    # Se aparta lo que hubiera a medio llenar de un reporte nuevo (vuelve al terminar).
+    st.session_state["_borrador_nuevo"] = {c: st.session_state.get(c) for c in CLAVES_FORM_REPORTE}
+    _limpiar_widgets_form_reporte()
+
+    pk_de_collera = {str(c["ColleraID"]): int(c["PK"]) for _, c in cargar_todas_colleras().iterrows()}
+    trabajos = []
+    for _, t in _de("Trabajos").iterrows():
+        desde = _txt(t.get("ColleraDesdeID"))
+        trabajos.append({
+            "id": new_row_id(), "actividad": _txt(t.get("Actividad")) or ACTIVIDADES_TRABAJO[0],
+            "pk": pk_de_collera.get(desde, 33), "collera_desde_id": desde,
+            "collera_hasta_id": _txt(t.get("ColleraHastaID")), "km_desde": _txt(t.get("KmDesde")),
+            "km_hasta": _txt(t.get("KmHasta")), "unidad": _txt(t.get("Unidad")) or UNIDADES_TRABAJO[0],
+            "cantidad": _num(t.get("Cantidad")), "hombres": int(_num(t.get("Hombres"))),
+        })
+    catalogo = {nombre: {"usado": False, "cantidad": 1.0} for nombre in EQUIPOS_CATALOGO}
+    otros = []
+    for _, e in _de("Equipos").iterrows():
+        nombre, cantidad = _txt(e.get("Equipo")), _num(e.get("Cantidad"), 1.0)
+        if nombre in catalogo:
+            catalogo[nombre] = {"usado": True, "cantidad": cantidad}
+        elif nombre:
+            otros.append({"id": new_row_id(), "nombre": nombre, "cantidad": cantidad})
+    materiales = []
+    for _, m in _de("Materiales").iterrows():
+        nombre = _txt(m.get("Material"))
+        en_catalogo = nombre in MATERIALES_CATALOGO
+        estado = _txt(m.get("Estado"))
+        materiales.append({"id": new_row_id(), "nombre": nombre if en_catalogo else "Otro (especificar)",
+                           "nombre_custom": "" if en_catalogo else nombre, "cantidad": _num(m.get("Cantidad")),
+                           "estado": estado if estado in ESTADOS_MATERIAL else ESTADOS_MATERIAL[0]})
+    asistencia = [{"nombre": _txt(a.get("Trabajador")), "cargo": _txt(a.get("Cargo")),
+                   "estado": "No asistió" if _txt(a.get("Estado")) == "No asistió" else "Asistió"}
+                  for _, a in _de("Asistencia").iterrows()]
+    df_fot = _de("Fotos")
+    fotos = [{"nombre": _txt(f.get("NombreArchivo")), "ruta": _txt(f.get("RutaArchivo"))} for _, f in df_fot.iterrows()]
+
+    st.session_state.reporte_trabajos = trabajos
+    st.session_state.reporte_equipos_catalogo = catalogo
+    st.session_state.reporte_equipos_otros = otros
+    st.session_state.reporte_materiales = materiales
+    st.session_state.reporte_asistencia = asistencia
+    grupo = _txt(rep.get("GrupoVia"))
+    grupo = (grupo.zfill(2) if grupo.isdigit() else grupo) or GRUPOS_VIA[0]
+    # Valores de los widgets de la corrección, con copia propia (como los *_mem del reporte
+    # nuevo): si Streamlit borra el valor de un widget, se repone desde acá.
+    campos = {"corr_grupo_via": grupo, "corr_fecha": _fecha_de_texto(rep.get("Fecha")),
+              "corr_ubicacion": _txt(rep.get("Ubicacion")), "corr_observaciones": _txt(rep.get("Observaciones"))}
+    for clave in CLAVES_WIDGETS_CORRECCION:
+        st.session_state.pop(clave, None)
+    st.session_state.corr = {"reporte_id": str(reporte_id), "fecha_creacion": _txt(rep.get("FechaCreacion")),
+                             "fotos": fotos, "contador": 0, "campos": campos}
+    st.session_state.page = "Corregir Reporte"
+    st.rerun()
+
+def _limpiar_widgets_form_reporte():
+    """Los widgets de Equipos y Asistencia tienen claves fijas (no por fila): si no se
+    borran, al pasar entre el reporte nuevo y la corrección mostrarían los valores del otro."""
+    for nombre in EQUIPOS_CATALOGO:
+        st.session_state.pop(f"equipo_usado_{_slug(nombre)}", None)
+        st.session_state.pop(f"equipo_cant_{_slug(nombre)}", None)
+    for clave in [k for k in st.session_state.keys() if str(k).startswith("asist_estado_")]:
+        st.session_state.pop(clave, None)
+
+def terminar_correccion():
+    """Sale de la corrección (guardada o cancelada) y repone el reporte nuevo apartado."""
+    _limpiar_widgets_form_reporte()
+    st.session_state.pop("corr", None)
+    apartado = st.session_state.pop("_borrador_nuevo", None) or {}
+    st.session_state.reporte_trabajos = apartado.get("reporte_trabajos") or []
+    st.session_state.reporte_equipos_catalogo = apartado.get("reporte_equipos_catalogo") or {
+        nombre: {"usado": False, "cantidad": 1.0} for nombre in EQUIPOS_CATALOGO}
+    st.session_state.reporte_equipos_otros = apartado.get("reporte_equipos_otros") or []
+    st.session_state.reporte_materiales = apartado.get("reporte_materiales") or []
+    st.session_state.reporte_asistencia = apartado.get("reporte_asistencia") or []
+    for clave in list(CLAVES_WIDGETS_CORRECCION) + [k for k in st.session_state.keys() if str(k).startswith("corr_quitar_")]:
+        st.session_state.pop(clave, None)
+
+def guardar_correccion_reporte(grupo_via, fecha_reporte, ubicacion, observaciones, quitar: set, fotos_nuevas) -> dict:
+    corr = st.session_state.corr
+    reporte_id = corr["reporte_id"]
+    trabajos = st.session_state.reporte_trabajos
+    if not trabajos:
+        return {"ok": False, "msg": "El reporte debe tener al menos una actividad en Trabajos."}
+    # SACYR pudo aprobarlo mientras se corregía: se revisa con los avisos recién leídos.
+    try:
+        avisos_frescos = load_avisos(fresco=True)
+    except Exception:
+        return {"ok": False, "msg": "No se pudo conectar con Google Sheets. Revisa la señal e intenta de nuevo: "
+                                    "lo que corregiste sigue en el formulario."}
+    aviso = aviso_de_reporte(reporte_id, avisos_frescos)
+    motivo = motivo_bloqueo_correccion(aviso)
+    if motivo:
+        return {"ok": False, "msg": f"Ya no se puede corregir: {motivo}."}
+
+    horas_dia = horas_jornada_por_fecha(fecha_reporte)
+    fecha_str = fecha_reporte.strftime("%Y-%m-%d")
+    usuario = st.session_state.usuario
+    trabajos_calc = [{**t, "hh": t["hombres"] * horas_dia} for t in trabajos]
+    equipos_usados = equipos_seleccionados()
+    fotos_quedan = [f for f in corr["fotos"] if f["nombre"] not in quitar]
+    fotos_agregadas = _guardar_fotos_subidas(reporte_id, fotos_nuevas, prefijo=f"foto_c{ahora():%Y%m%d%H%M%S}")
+    bloques = {
+        "Reportes": [[reporte_id, fecha_str, grupo_via, usuario, observaciones or "",
+                      corr["fecha_creacion"] or now_str(), ubicacion or ""]],
+        "Trabajos": [[reporte_id, t["actividad"], t["collera_desde_id"], t["collera_hasta_id"],
+                      t["km_desde"], t["km_hasta"], t["unidad"], t["cantidad"], t["hombres"], t["hh"]]
+                     for t in trabajos_calc],
+        "Equipos": [[reporte_id, e["nombre"], e["cantidad"]] for e in equipos_usados],
+        "Materiales": [[reporte_id, _resolver_nombre(m), m["cantidad"], m.get("estado", "")]
+                       for m in st.session_state.reporte_materiales],
+        "Asistencia": [[reporte_id, a["nombre"], a["cargo"], a["estado"], "", "", ""]
+                       for a in st.session_state.reporte_asistencia],
+        "Fotos": [[reporte_id, f["nombre"], f["ruta"]] for f in fotos_quedan]
+                 + [[reporte_id, nombre, ruta] for nombre, ruta in fotos_agregadas],
+    }
+    if not reemplazar_reporte(reporte_id, bloques):
+        return {"ok": False, "msg": "No se pudo guardar la corrección en Google Sheets (sin conexión o Google no "
+                                    "respondió). El reporte quedó como estaba; lo que corregiste sigue en el "
+                                    "formulario, intenta de nuevo."}
+    fotos_respaldo = _respaldar_fotos_sheets(reporte_id, fotos_agregadas)
+
+    resumen = {"reporte_id": reporte_id, "fecha": fecha_str, "trabajos": trabajos_calc, "equipos": equipos_usados,
+               "materiales": st.session_state.reporte_materiales, "asistencia": st.session_state.reporte_asistencia,
+               "colleras": colleras_desde_inspecciones(inspecciones_filtradas(fecha_str, usuario, reporte_id)),
+               "total_hh": sum(t["hh"] for t in trabajos_calc)}
+    descripcion = f"{texto_resumen_reporte(resumen)} Corregido por {usuario} el {now_str()}."
+    avisos_msg = ""
+    try:
+        if aviso is None:
+            crear_aviso_desde_reporte(reporte_id, grupo_via, ubicacion, descripcion, creado_por=usuario)
+        else:
+            # Se parte de la fila recién leída (no de la sesión, que puede tener hasta 60 s).
+            fila = {**aviso, "Estado": "Nuevo", "ValidacionNivel": "Sacyr",
+                    "Activo": f"Reporte Diario · Grupo Vía {grupo_via}",
+                    "Ubicacion": ubicacion or f"Grupo Vía {grupo_via}", "Descripcion": descripcion}
+            for sufijo in ("Sacyr", "ADI", "EFE", "Subcontrato"):
+                fila.update({f"Aprobado{sufijo}": False, f"FechaVal{sufijo}": "", f"RespVal{sufijo}": ""})
+            mascara = st.session_state.avisos["AvisoID"].astype(str) == str(aviso["AvisoID"])
+            if mascara.any():
+                for col in AVISO_COLUMNS:
+                    st.session_state.avisos.loc[mascara, col] = fila.get(col, "")
+            else:
+                st.session_state.avisos = pd.concat([st.session_state.avisos, pd.DataFrame([fila])], ignore_index=True)
+            save_all_avisos()
+    except Exception:
+        print(traceback.format_exc(), flush=True)
+        avisos_msg = (" Ojo: no se pudo devolver su aviso a validación; avisa a SACYR que el reporte "
+                      "fue corregido.")
+    st.session_state.pop(f"docs_historico_{reporte_id}", None)  # el Excel/PDF preparado ya no sirve
+    msg = f"Reporte {reporte_id} corregido ✅ Vuelve a validación de SACYR." + avisos_msg
+    if fotos_respaldo is False:
+        msg += " Alguna foto nueva no se pudo respaldar en Google Sheets."
+    return {"ok": True, "msg": msg}
+
+def page_corregir_reporte():
+    corr = st.session_state.get("corr")
+    if not corr:
+        st.session_state.page = "Mis Reportes"
+        st.rerun()
+    reporte_id = corr["reporte_id"]
+    app_header(f"Corregir {reporte_id}", back_page="Mis Reportes")
+    perfil_bar()
+
+    aviso = aviso_de_reporte(reporte_id)
+    if aviso is not None and aviso.get("Estado") in ("Observado", "Rechazado"):
+        obs = next((o for o in (str(_limpiar_valor(aviso.get(c)) or "").strip()
+                                for c in ("ObsSacyr", "ObsADI", "ObsEFE", "ObsSubcontrato")) if o), "")
+        st.warning(f"{'🟨 Observado' if aviso['Estado'] == 'Observado' else '⛔ Rechazado'}"
+                   + (f": {obs}" if obs else ""))
+    st.info("Corrige lo que esté malo y presiona **Guardar corrección**. El reporte mantiene su número "
+            "y vuelve a validación desde SACYR.")
+
+    campos = corr["campos"]
+    for clave in CLAVES_WIDGETS_CORRECCION:
+        if clave not in st.session_state:
+            st.session_state[clave] = campos[clave]
+
+    st.markdown("#### Datos generales")
+    c1, c2 = st.columns(2)
+    with c1:
+        gv = campos["corr_grupo_via"]
+        grupo_via = st.selectbox("Grupo Vía", GRUPOS_VIA if gv in GRUPOS_VIA else GRUPOS_VIA + [gv], key="corr_grupo_via")
+    with c2:
+        fecha_reporte = st.date_input("Fecha", key="corr_fecha")
+    campos.update(corr_grupo_via=grupo_via, corr_fecha=fecha_reporte)
+    horas_dia = horas_jornada_por_fecha(fecha_reporte)
+    st.caption(f"📅 {DIAS_ES[fecha_reporte.weekday()]} → jornada estándar: **{horas_dia} h por trabajador**.")
+    ubicacion = st.text_input("Ubicación", key="corr_ubicacion")
+    campos["corr_ubicacion"] = ubicacion
+
+    st.divider()
+    st.markdown("#### 🛠️ Trabajos")
+    render_trabajos_section()
+    if st.button("➕ Agregar actividad", key="btn_add_trabajo_corr"):
+        st.session_state.reporte_trabajos.append(new_trabajo_row())
+        st.rerun()
+    st.caption("🛤️ Las colleras inspeccionadas se corrigen en **Control de Durmientes**.")
+
+    st.divider()
+    st.markdown("#### 🚜 Equipos")
+    render_equipos_section()
+
+    st.divider()
+    st.markdown("#### 📦 Materiales")
+    render_materiales_section()
+    if st.button("➕ Agregar material", key="btn_add_material_corr"):
+        st.session_state.reporte_materiales.append(new_material_row())
+        st.rerun()
+
+    st.divider()
+    st.markdown("#### 📷 Fotografías")
+    quitar = corr.setdefault("quitar", set())
+    if corr["fotos"]:
+        _restaurar_fotos_desde_sheets([(reporte_id, f["nombre"]) for f in corr["fotos"]])
+        st.caption("Marca «Quitar» en las fotos que no correspondan.")
+        cols = st.columns(2)
+        for i, f in enumerate(corr["fotos"]):
+            with cols[i % 2]:
+                ruta = _ubicar_foto(reporte_id, f["nombre"], f["ruta"])
+                if ruta:
+                    st.image(ruta, width="stretch")
+                else:
+                    st.caption(f"(No disponible: {f['nombre']})")
+                clave = f"corr_quitar_{i}_{f['nombre']}"
+                if clave not in st.session_state:
+                    st.session_state[clave] = f["nombre"] in quitar
+                if st.checkbox("Quitar", key=clave):
+                    quitar.add(f["nombre"])
+                else:
+                    quitar.discard(f["nombre"])
+    fotos_nuevas = st.file_uploader("Agregar foto(s)", type=["png", "jpg", "jpeg"], accept_multiple_files=True,
+                                    key=f"corr_fotos_{corr['contador']}")
+
+    st.divider()
+    st.markdown("#### 📝 Observaciones")
+    observaciones = st.text_area("Observaciones", key="corr_observaciones", height=100, label_visibility="collapsed")
+    campos["corr_observaciones"] = observaciones
+
+    st.divider()
+    st.markdown("#### 👷 Control de Asistencia")
+    render_asistencia_section()
+
+    st.divider()
+    g1, g2 = st.columns(2)
+    with g1:
+        if st.button("💾 Guardar corrección", key="btn_guardar_correccion", type="primary", width="stretch"):
+            with st.spinner("Guardando corrección..."):
+                resultado = guardar_correccion_reporte(grupo_via, fecha_reporte, ubicacion, observaciones,
+                                                       quitar, fotos_nuevas)
+            if resultado["ok"]:
+                terminar_correccion()
+                st.session_state.mis_reportes_mensaje = resultado["msg"]
+                st.session_state.selected_reporte = reporte_id
+                st.session_state.page = "Mis Reportes"
+                st.rerun()
+            else:
+                st.error(resultado["msg"])
+    with g2:
+        if st.button("Cancelar", key="btn_cancelar_correccion", width="stretch"):
+            terminar_correccion()
+            st.session_state.page = "Mis Reportes"
+            st.rerun()
 
 def terreno_mis_avisos():
     app_header("Mis Avisos", back_page="Inicio")
@@ -4086,6 +4624,8 @@ def terreno_mis_avisos():
 
 def flujo_terreno():
     page = st.session_state.page
+    if st.session_state.get("corr") and page != "Corregir Reporte":
+        terminar_correccion()  # salió de la corrección sin guardar (atrás, menú inferior...)
     if page == "Inicio":
         terreno_inicio()
     elif page == "Crear Incidencia":
@@ -4102,6 +4642,8 @@ def flujo_terreno():
         page_control_durmientes_terreno()
     elif page == "Detalle Reporte":
         terreno_detalle_reporte()
+    elif page == "Corregir Reporte":
+        page_corregir_reporte()
     else:
         st.session_state.page = "Inicio"
         st.rerun()
@@ -4143,11 +4685,7 @@ def validador_inicio():
     if st.button("📦  Preparar descarga", key="btn_preparar_respaldo"):
         with st.spinner("Leyendo el histórico desde Google Sheets..."):
             st.session_state.respaldo = {
-                "periodo": periodo,
-                "excel": generar_respaldo_plano(*anio_mes),
-                "pdf": generar_respaldo_pdf(*anio_mes),
-                "zip": generar_respaldo_fotos_zip(*anio_mes),
-                "generado": now_str(),
+                "periodo": periodo, **preparar_paquete_respaldo(*anio_mes), "generado": now_str(),
                 "archivos": (nombre_archivo_respaldo("xlsx", *anio_mes), nombre_archivo_respaldo("pdf", *anio_mes),
                              nombre_archivo_respaldo("zip", *anio_mes, prefijo="fotos")),
             }
@@ -4155,28 +4693,7 @@ def validador_inicio():
     if respaldo and respaldo["periodo"] == periodo:
         st.caption(f"{'Histórico completo' if periodo == 'Todo el histórico' else nombre_mes(periodo)} "
                    f"preparado el {respaldo['generado']}.")
-        if not (respaldo["excel"] or respaldo["zip"]):
-            st.info("No hay Reportes Diarios en este período.")
-        col_excel, col_pdf, col_fotos = st.columns(3)
-        with col_excel:
-            if respaldo["excel"]:
-                st.download_button(
-                    "💾  Excel", data=respaldo["excel"], file_name=respaldo["archivos"][0],
-                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                    key="btn_backup_reportes", width="stretch",
-                )
-        with col_pdf:
-            if respaldo["pdf"]:
-                st.download_button(
-                    "📄  PDF", data=respaldo["pdf"], file_name=respaldo["archivos"][1], mime="application/pdf",
-                    key="btn_backup_reportes_pdf", width="stretch",
-                )
-        with col_fotos:
-            if respaldo["zip"]:
-                st.download_button(
-                    "🖼️  Fotos (ZIP)", data=respaldo["zip"], file_name=respaldo["archivos"][2], mime="application/zip",
-                    key="btn_backup_fotos", width="stretch",
-                )
+        mostrar_botones_respaldo(respaldo, "backup")
 
     if st.session_state.perfil == "Sacyr":  # herramientas de recuperación: solo Sacyr (no ADI, EFE ni Subcontrato)
         render_avanzado_sacyr()
@@ -4213,9 +4730,38 @@ def render_avanzado_sacyr():
             else:
                 st.info("No hay fotos locales pendientes de respaldar (o Google Sheets no está configurado).")
 
-def validar_aviso(aviso_id: str, accion: str, obs: str = "") -> str:
+        st.divider()
+        render_firmar_aprobaciones_genericas()
+
+def render_firmar_aprobaciones_genericas():
+    """Las aprobaciones quedan firmadas con el `nombre` de la cuenta en Secrets. Mientras la
+    cuenta de SACYR se llamaba «Sacyr», los PDF decían «Sacyr» en vez de la persona que
+    aprobó. Esto reemplaza esa firma genérica por el nombre actual de la cuenta."""
+    usuario = str(st.session_state.usuario).strip()
+    df = st.session_state.avisos
+    genericas = df["AprobadoSacyr"].apply(_a_bool) & (df["RespValSacyr"].astype(str).str.strip().str.lower() == "sacyr")
+    n = int(genericas.sum())
+    if usuario.lower() == "sacyr":
+        st.caption("Las aprobaciones se firman con el nombre de esta cuenta («Sacyr»). Para que en los PDF salga "
+                   "el nombre de la persona que aprueba, cambia `nombre` de la cuenta sacyr en Secrets.")
+        return
+    if not n:
+        return
+    st.caption(f"{n} aprobación(es) de SACYR quedaron firmadas como «Sacyr» (antes de que la cuenta tuviera "
+               f"el nombre de la persona). Este botón las firma como **{usuario}**: queda así en los PDF y Excel.")
+    if st.button(f"✍️ Firmar {n} aprobación(es) como {usuario}", key="btn_firmar_aprob_genericas"):
+        st.session_state.avisos.loc[genericas, "RespValSacyr"] = usuario
+        try:
+            save_all_avisos()
+        except ErrorGuardadoSheets:
+            st.error("No se pudo guardar en Google Sheets. Intenta de nuevo.")
+            return
+        st.success(f"Listo: {n} aprobación(es) firmadas como {usuario} ✅")
+
+def validar_aviso(aviso_id: str, accion: str, obs: str = "", guardar: bool = True) -> str:
     """Aprueba, observa o rechaza un aviso con el perfil actual (se usa desde el Backlog).
-    Devuelve el mensaje para mostrar. Lanza ErrorGuardadoSheets si no se pudo guardar."""
+    Devuelve el mensaje para mostrar. Lanza ErrorGuardadoSheets si no se pudo guardar.
+    guardar=False deja el cambio en memoria: en lote, quien llama guarda una sola vez."""
     role = st.session_state.perfil
     df = st.session_state.avisos
     mascara = df["AvisoID"] == aviso_id
@@ -4236,7 +4782,8 @@ def validar_aviso(aviso_id: str, accion: str, obs: str = "") -> str:
     else:
         st.session_state.avisos.loc[mascara, ["Estado", columnas[1]]] = ["Rechazado", obs]
         mensaje = f"⛔ {aviso_id} rechazado."
-    save_all_avisos()
+    if guardar:
+        save_all_avisos()
     return mensaje
 
 def acciones_validacion_backlog(aviso_id: str):
@@ -4261,6 +4808,78 @@ def acciones_validacion_backlog(aviso_id: str):
                             else:
                                 st.session_state.backlog_mensaje = validar_aviso(aviso_id, accion, comentario.strip())
                                 st.rerun()
+
+def fecha_de_aviso(row, fechas_reporte: dict) -> str:
+    """'AAAA-MM-DD' del aviso: la Fecha de su Reporte Diario, o la de creación si no tiene."""
+    rid = str(row.get("ReporteID") or "")
+    fecha = fechas_reporte[rid] if rid and rid in fechas_reporte else row.get("FechaHora")
+    return str(_fecha_desde_serial(fecha) or "")[:10]
+
+def _marcar_seleccion_backlog(ids: list, valor: bool):
+    for i in ids:
+        st.session_state[f"sel_{i}"] = valor
+
+def panel_seleccion_backlog(df: pd.DataFrame, ids_por_aprobar: set, fechas_rep: dict, mes_sel: str):
+    """Selección múltiple sobre lo que muestra el filtro actual: aprobar en lote y descargar
+    (Excel, PDF y fotos) los Reportes Diarios de los avisos marcados."""
+    if df is None or df.empty:
+        return
+    ids_visibles = df["AvisoID"].astype(str).tolist()
+    elegidos = [i for i in ids_visibles if st.session_state.get(f"sel_{i}")]
+    c1, c2 = st.columns(2)
+    c1.button(f"☑ Seleccionar los {len(ids_visibles)} visibles", key="btn_sel_todos", width="stretch",
+              on_click=_marcar_seleccion_backlog, args=(ids_visibles, True))
+    c2.button("☐ Limpiar selección", key="btn_sel_ninguno", width="stretch",
+              on_click=_marcar_seleccion_backlog, args=(ids_visibles, False))
+    if not elegidos:
+        st.caption("Marca los avisos con la casilla de su izquierda para aprobarlos o descargarlos en conjunto.")
+        return
+    aprobables = [i for i in elegidos if i in ids_por_aprobar]
+    reportes = sorted({str(r) for r in df[df["AvisoID"].astype(str).isin(elegidos)]["ReporteID"].fillna("")
+                       if str(r).strip()})
+    st.info(f"{len(elegidos)} seleccionado(s) · {len(aprobables)} por aprobar por ti · {len(reportes)} con Reporte Diario")
+    if aprobables:
+        def _validar_lote(accion: str, comentario: str = ""):
+            resultados = [validar_aviso(i, accion, comentario, guardar=False) for i in aprobables]
+            save_all_avisos()  # una sola escritura a Sheets para todo el lote
+            ok = sum(not r.startswith("⚠️") for r in resultados)
+            _marcar_seleccion_backlog(aprobables, False)
+            verbo = {"aprobar": "✅ aprobado(s)", "observar": "🟨 observado(s)", "rechazar": "⛔ rechazado(s)"}[accion]
+            st.session_state.backlog_mensaje = f"{ok} aviso(s) {verbo}" + (
+                f" · ⚠️ {len(resultados) - ok} ya no esperaban tu validación." if ok < len(resultados) else ".")
+            st.rerun()
+
+        a1, a2 = st.columns(2)
+        with a1:
+            with st.popover(f"✅ Aprobar seleccionados ({len(aprobables)})", width="stretch"):
+                st.write(f"Se aprobarán {len(aprobables)} aviso(s) con tu perfil ({st.session_state.perfil}).")
+                if st.button("Confirmar aprobación", key="btn_aprobar_lote", type="primary", width="stretch"):
+                    _validar_lote("aprobar")
+        with a2:
+            with st.popover(f"🟨 Observar / ⛔ Rechazar ({len(aprobables)})", width="stretch"):
+                comentario = st.text_area("Comentario para todos (obligatorio)", key="com_lote", height=80,
+                                          placeholder="Ej: falta la asistencia del día")
+                o1, o2 = st.columns(2)
+                for col, accion, etiqueta in ((o1, "observar", "🟨 Observar"), (o2, "rechazar", "⛔ Rechazar")):
+                    with col:
+                        if st.button(etiqueta, key=f"btn_{accion}_lote", width="stretch"):
+                            if not comentario.strip():
+                                st.error("Escribe el comentario.")
+                            else:
+                                _validar_lote(accion, comentario.strip())
+    if reportes:
+        etiqueta = f"seleccion_{len(reportes)}_reportes"
+        if st.button(f"📦 Preparar descarga de {len(reportes)} reporte(s)", key="btn_preparar_seleccion", width="stretch"):
+            with st.spinner("Generando Excel, PDF y fotos..."):
+                st.session_state.descarga_seleccion = {
+                    "reportes": reportes, **preparar_paquete_respaldo(ids=reportes),
+                    "archivos": (f"{etiqueta}.xlsx", f"{etiqueta}.pdf", f"fotos_{etiqueta}.zip"),
+                }
+        paquete = st.session_state.get("descarga_seleccion")
+        if paquete and paquete["reportes"] == reportes:
+            mostrar_botones_respaldo(paquete, "sel")
+    else:
+        st.caption("Los avisos marcados no tienen Reporte Diario asociado: no hay documentos que descargar.")
 
 def validador_backlog():
     app_header("Backlog de Avisos", back_page="Inicio", right_icon="➕")
@@ -4292,8 +4911,26 @@ def validador_backlog():
     )
     if mes_sel != "Todos los meses":
         df = df[df["_mes"] == mes_sel]
+        # Semana / día dentro del mes. La fecha es la del Reporte Diario (no la de creación del aviso).
+        df = df.assign(_dia=[fecha_de_aviso(f, fechas_rep) for f in df.to_dict("records")]) if not df.empty else df.assign(_dia=[])
+        vista = st.segmented_control("Ver", ["Todo el mes", "Por semana", "Por día"], default="Todo el mes",
+                                     key="backlog_vista") or "Todo el mes"
+        if vista == "Por semana":
+            semanas = semanas_del_mes(int(mes_sel[:4]), int(mes_sel[5:7]))
+            n_sem = [int(df["_dia"].between(a.isoformat(), b.isoformat()).sum()) for a, b in semanas]
+            i_sem = st.selectbox("Semana", list(range(len(semanas))), key=f"backlog_semana_{mes_sel}",
+                                 format_func=lambda i: f"Semana {i + 1} · {semanas[i][0]:%d/%m} al {semanas[i][1]:%d/%m} · {n_sem[i]} aviso(s)")
+            df = df[df["_dia"].between(semanas[i_sem][0].isoformat(), semanas[i_sem][1].isoformat())]
+        elif vista == "Por día":
+            dias = sorted({d for d in df["_dia"] if d}, reverse=True)
+            if dias:
+                por_dia = df["_dia"].value_counts().to_dict()
+                dia_sel = st.selectbox("Día", dias, key=f"backlog_dia_{mes_sel}",
+                                       format_func=lambda d: f"{d[8:10]}/{d[5:7]}/{d[:4]} · {por_dia.get(d, 0)} aviso(s)")
+                df = df[df["_dia"] == dia_sel]
     if st.toggle("Ver solo los que me tocan", key="backlog_solo_mios"):
         df = df[df["AvisoID"].astype(str).isin(ids_por_aprobar)]
+    panel_seleccion_backlog(df, ids_por_aprobar, fechas_rep, mes_sel)
     tab1, tab2, tab3 = st.tabs(["Pendientes", "OT Creada", "Cerrados"])
 
     def render_list(filtered_df):
@@ -4309,7 +4946,9 @@ def validador_backlog():
             # dejaba la pantalla con cientos de avisos seguidos y no se notaba la agrupación.
             with st.expander(titulo, expanded=(i == 0)):
                 for _, row in del_mes.iterrows():
-                    colA, colB = st.columns([5, 1])
+                    colS, colA, colB = st.columns([0.6, 5, 1])
+                    with colS:
+                        st.checkbox("Seleccionar", key=f"sel_{row['AvisoID']}", label_visibility="collapsed")
                     with colA:
                         render_aviso_row(row)
                     with colB:
@@ -4814,6 +5453,14 @@ def page_planificacion():
         st.dataframe(df_comp, hide_index=True, width="stretch")
         df_comp = df_comp.rename(columns={"Planificado a la fecha": "Planificado"})
 
+    tablas_excel = {f"Plan vs Ejecutado {vista}"[:31]: df_comp}
+    if vista == "Semanal" and actividades:
+        tablas_excel["Por semana"] = pd.DataFrame(pivote)
+    periodo_txt = {"Semanal": f"{anio}-{mes:02d}_semana{idx + 1}" if vista == "Semanal" else "",
+                   "Mensual": f"{anio}-{mes:02d}"}.get(vista, f"ciclo_{anio}")
+    boton_excel_tablas("📊 Descargar Excel (Plan vs Ejecutado)", tablas_excel,
+                       f"Plan_vs_Ejecutado_{vista.split()[0]}_{periodo_txt}.xlsx", "btn_excel_plan_vs_ejecutado")
+
     grafico = grafico_avance(df_comp)
     if grafico is not None:
         st.markdown("##### Avance por actividad")
@@ -4883,6 +5530,10 @@ def page_dashboard_durmientes():
     st.divider()
     st.markdown("#### Detalle por PK")
     st.dataframe(pd.DataFrame(filas), hide_index=True, width="stretch")
+    boton_excel_tablas("📊 Descargar Excel (Distribución por PK)", {
+        "Detalle por PK": pd.DataFrame(filas),
+        "Distribución": df_torta.rename(columns={"Colleras": "N° Colleras"}),
+    }, f"Distribucion_colleras_{ahora():%Y-%m-%d}.xlsx", "btn_excel_distribucion_colleras")
 
 def page_control_colleras():
     """Pantalla de administración: edita el estado de durmientes de cualquier collera
