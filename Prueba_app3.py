@@ -123,6 +123,9 @@ div.stButton > button, div.stFormSubmitButton > button, div.stDownloadButton > b
     [class*="st-key-otbtns_"] div[data-testid="stHorizontalBlock"] { flex-wrap: nowrap !important; }
     [class*="st-key-otbtns_"] div[data-testid="stHorizontalBlock"] > div[data-testid="stColumn"] { min-width: 0 !important; flex: 1 1 0 !important; }
     [class*="st-key-otbtns_"] button { padding: 0.5rem 0.2rem !important; font-size: 13px !important; }
+    [class*="st-key-repbtns_"] div[data-testid="stHorizontalBlock"], .st-key-mr_filtros div[data-testid="stHorizontalBlock"] { flex-wrap: nowrap !important; }
+    [class*="st-key-repbtns_"] div[data-testid="stHorizontalBlock"] > div[data-testid="stColumn"],
+    .st-key-mr_filtros div[data-testid="stHorizontalBlock"] > div[data-testid="stColumn"] { min-width: 0 !important; flex: 1 1 0 !important; }
     .st-key-cd_nav div[data-testid="stHorizontalBlock"] { flex-wrap: nowrap !important; }
     .st-key-cd_nav div[data-testid="stHorizontalBlock"] > div[data-testid="stColumn"] { min-width: 0 !important; }
     .st-key-cd_nav div[data-testid="stHorizontalBlock"] > div[data-testid="stColumn"]:first-child { flex: 1 1 0 !important; }
@@ -168,6 +171,23 @@ div.stButton > button, div.stFormSubmitButton > button, div.stDownloadButton > b
 .chip-espera { background: #FFE8B3; color: #7A5200; }
 .chip-cola { background: #E2E3E5; color: #41464B; }
 .aprob-nota { font-size: 12px; opacity: .85; margin-top: 3px; }
+.chip-mal { background: #F8D7DA; color: #842029; }
+
+/* ---- Mis Reportes: tarjetas compactas ---- */
+[class*="st-key-repfila_"] { padding: 10px 12px !important; gap: 8px !important; }
+[class*="st-key-repfila_"] [data-testid="stMarkdownContainer"] { margin-bottom: 0 !important; }  /* Streamlit le pone -16px */
+[class*="st-key-repfila_"] [data-testid="stMarkdownContainer"] p { margin: 0 !important; }
+.rep-linea1 { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; }
+.rep-id { font-weight: 800; font-size: 16px; }
+.rep-fecha { font-size: 13.5px; font-weight: 600; opacity: .85; white-space: nowrap; }
+.rep-linea2 { font-size: 12.5px; opacity: .7; margin-top: 1px; }
+.rep-item .chips-aprob { margin-top: 5px; }
+.rep-nota { font-size: 12.5px; margin-top: 5px; padding: 4px 8px; border-radius: 8px; background: #FFF3CD; color: #664D03; }
+[class*="st-key-repbtns_"] div[data-testid="stHorizontalBlock"] { gap: 8px !important; }
+[class*="st-key-repbtns_"] button { min-height: 38px !important; padding: 4px 6px !important; font-size: 14px !important; }
+[class*="st-key-corr_rep_"] button { background: #0B3B8A !important; color: #fff !important; border: none !important; }
+.rep-bloqueado { text-align: center; font-size: 13px; opacity: .65; padding: 9px 0; }
+.st-key-mr_filtros div[data-testid="stHorizontalBlock"] { gap: 8px !important; }
 .aviso-meta { color: #888; font-size: 12px; margin-top: 4px; }
 
 /* ---- Login ---- */
@@ -4239,7 +4259,7 @@ def terreno_inicio():
     if n_obs or n_rech:
         partes = ([f"**{n_obs}** observado(s)"] if n_obs else []) + ([f"**{n_rech}** rechazado(s)"] if n_rech else [])
         st.warning(f"🔔 Tienes {' y '.join(partes)}. Revísalos en «Mis Avisos»; los Reportes Diarios "
-                   "se corrigen en «Mis Reportes» (botón ✏️).")
+                   "se corrigen en «Mis Reportes» (botón ✏️ Editar reporte).")
     c1, c2 = st.columns(2)
     with c1:
         st.button("➕  Crear Incidencia", key="btn_crear_aviso", on_click=_ir_a, args=("Crear Incidencia",))
@@ -4262,42 +4282,128 @@ def terreno_mis_reportes():
     if mios.empty:
         st.info("Aún no has enviado Reportes Diarios.")
         return
-    mios = mios.sort_values(["Fecha", "ReporteID"], ascending=False, key=lambda s: s.astype(str))
-    mios = mios.assign(_mes=mios["Fecha"].map(_mes_de))
+    mios = mios.assign(_fecha=mios["Fecha"].map(lambda f: str(_fecha_desde_serial(f) or "")[:10]))
+    mios = mios.sort_values(["_fecha", "ReporteID"], ascending=False, key=lambda s: s.astype(str))
+    mios = mios.assign(_mes=mios["_fecha"].map(_mes_de))
     mensaje = st.session_state.pop("mis_reportes_mensaje", None)
     if mensaje:
         st.success(mensaje)
-    estados = {str(r): (aviso_de_reporte(r) or {}).get("Estado") for r in mios["ReporteID"]}
+    error = st.session_state.pop("mis_reportes_error", None)
+    if error:
+        st.error(error)
+
+    # El aviso de cada reporte, una sola vez (antes se buscaba 3 veces por fila).
+    avisos_por_reporte = {}
+    df_av = st.session_state.avisos
+    if not df_av.empty and "ReporteID" in df_av.columns:
+        for _, fila in df_av.iterrows():
+            avisos_por_reporte[str(fila["ReporteID"])] = fila.to_dict()
+    estados = {str(r): avisos_por_reporte.get(str(r), {}).get("Estado") for r in mios["ReporteID"]}
     a_corregir = [r for r, e in estados.items() if e in ("Observado", "Rechazado")]
     if a_corregir:
-        st.warning(f"🔔 Tienes {len(a_corregir)} reporte(s) observado(s) o rechazado(s) para corregir: "
-                   + ", ".join(a_corregir))
-    st.caption(f"{len(mios)} reporte(s) enviados. Puedes corregir un reporte mientras SACYR no lo apruebe, "
+        st.warning(f"🔔 {len(a_corregir)} reporte(s) observado(s) o rechazado(s) para corregir: " + ", ".join(a_corregir))
+
+    # Buscador por número y filtro por día (en una sola fila también en el celular).
+    with st.container(key="mr_filtros"):
+        f1, f2 = st.columns([1, 1])
+        with f1:
+            texto = st.text_input("🔎 N° de reporte", key="mr_buscar", placeholder="Ej: 249")
+        with f2:
+            dia = st.date_input("📅 Día", value=None, key="mr_dia", format="DD/MM/YYYY")
+    solo_corregir = bool(a_corregir) and st.toggle("Solo los que debo corregir", key="mr_solo_corregir")
+    filtrando = bool(texto.strip()) or dia is not None or solo_corregir
+
+    st.caption(f"{len(mios)} reporte(s) enviados. ✏️ Editar: mientras SACYR no lo apruebe, "
                "o cuando te lo observen o rechacen.")
-    # Agrupados por mes (según la Fecha del reporte; vale también para los ya guardados),
-    # el más reciente abierto.
+    if filtrando:
+        resultado = mios
+        digitos = re.sub(r"\D", "", texto)
+        if texto.strip():
+            if digitos:
+                numero = resultado["ReporteID"].astype(str).str.replace(r"\D", "", regex=True).str.lstrip("0")
+                resultado = resultado[numero.str.contains(digitos.lstrip("0") or "0", regex=False)]
+            else:
+                resultado = resultado[resultado["ReporteID"].astype(str).str.contains(texto.strip(), case=False, regex=False)]
+        if dia is not None:
+            resultado = resultado[resultado["_fecha"] == dia.isoformat()]
+        if solo_corregir:
+            resultado = resultado[resultado["ReporteID"].astype(str).isin(a_corregir)]
+        c1, c2 = st.columns([3, 2])
+        with c1:
+            st.markdown(f"**{len(resultado)}** resultado(s)")
+        with c2:
+            st.button("✖ Quitar filtros", key="mr_limpiar", on_click=_limpiar_filtros_mis_reportes, width="stretch")
+        if resultado.empty:
+            st.info("No hay reportes con ese número o en ese día.")
+        MAX_RESULTADOS = 60
+        for _, rep in resultado.head(MAX_RESULTADOS).iterrows():
+            _tarjeta_mis_reporte(rep, avisos_por_reporte.get(str(rep["ReporteID"])))
+        if len(resultado) > MAX_RESULTADOS:
+            st.caption(f"Se muestran los {MAX_RESULTADOS} más recientes: afina la búsqueda para ver el resto.")
+        return
+
+    # Sin filtros: agrupados por mes (según la Fecha del reporte), el más reciente abierto.
     for i, mes in enumerate(sorted(mios["_mes"].unique(), reverse=True)):
         del_mes = mios[mios["_mes"] == mes]
         with st.expander(f"📅 {nombre_mes(mes)} · {len(del_mes)} reporte(s)", expanded=(i == 0)):
             for _, rep in del_mes.iterrows():
-                rid = str(rep["ReporteID"])
-                colA, colB = st.columns([4, 1])
-                with colA:
-                    st.markdown(f"**{rid}** · {rep['Fecha']}")
-                    sacyr, adi = aprobaciones_de_reporte(rid)
-                    st.caption(f"Grupo Vía {rep['GrupoVia']} · creado {rep.get('FechaCreacion', '')} · "
-                               f"SACYR: {sacyr['estado']} · ADI: {adi['estado']}")
-                    if estados.get(rid) in ("Observado", "Rechazado"):
-                        aviso = aviso_de_reporte(rid) or {}
-                        obs = next((o for o in (str(_limpiar_valor(aviso.get(c)) or "").strip()
-                                                for c in ("ObsSacyr", "ObsADI", "ObsEFE", "ObsSubcontrato")) if o), "")
-                        st.caption(f"{'🟨 Observado' if estados[rid] == 'Observado' else '⛔ Rechazado'}"
-                                   + (f": {obs}" if obs else ""))
-                with colB:
-                    st.button("Ver ›", key=f"ver_rep_{rid}", on_click=_ir_a, args=("Detalle Reporte",), kwargs={"selected_reporte": rid})
-                    if motivo_bloqueo_correccion(aviso_de_reporte(rid)) is None:
-                        if st.button("✏️", key=f"corr_rep_{rid}", help="Corregir este reporte"):
-                            abrir_correccion(rid)
+                _tarjeta_mis_reporte(rep, avisos_por_reporte.get(str(rep["ReporteID"])))
+
+def _limpiar_filtros_mis_reportes():
+    for clave in ("mr_buscar", "mr_dia", "mr_solo_corregir"):
+        st.session_state.pop(clave, None)  # el widget vuelve a su valor por defecto
+
+CHIP_ESTADO_REPORTE = {"Aprobado": "chip-ok", "Pendiente": "chip-cola", "Observado": "chip-espera", "Rechazado": "chip-mal"}
+
+def _fecha_corta(valor) -> str:
+    """'2026-11-26' -> '26-11-2026'; '2026-11-27 20:40' -> '27-11 20:40'."""
+    txt = str(_fecha_desde_serial(valor) or "").strip()
+    try:
+        if len(txt) > 10:
+            return datetime.strptime(txt[:16], "%Y-%m-%d %H:%M").strftime("%d-%m %H:%M")
+        return datetime.strptime(txt[:10], "%Y-%m-%d").strftime("%d-%m-%Y")
+    except ValueError:
+        return txt
+
+def _tarjeta_mis_reporte(rep, aviso: dict | None):
+    """Un reporte en Mis Reportes: tarjeta compacta con su estado y, abajo en la misma fila,
+    los botones Ver y Editar reporte."""
+    rid = str(rep["ReporteID"])
+    grupo = str(_limpiar_valor(rep["GrupoVia"])).strip()
+    grupo = grupo.zfill(2) if grupo.isdigit() else grupo
+    sacyr, adi = aprobaciones_de_reporte(rid)
+    chips = "".join(
+        f"<span class='chip-aprob {CHIP_ESTADO_REPORTE.get(a['estado'], 'chip-cola')}'>{html_escape(a['rol'])}: "
+        f"{html_escape(a['estado'])}</span>" for a in (sacyr, adi))
+    nota = ""
+    if aviso and aviso.get("Estado") in ("Observado", "Rechazado"):
+        obs = next((o for o in (str(_limpiar_valor(aviso.get(c)) or "").strip()
+                                for c in ("ObsSacyr", "ObsADI", "ObsEFE", "ObsSubcontrato")) if o), "")
+        nota = (f"<div class='rep-nota'>{'🟨 Observado' if aviso['Estado'] == 'Observado' else '⛔ Rechazado'}"
+                + (f": {html_escape(obs)}" if obs else "") + "</div>")
+    with st.container(key=f"repfila_{rid}", border=True):
+        st.markdown(
+            f"""<div class="rep-item">
+                    <div class="rep-linea1"><span class="rep-id">{html_escape(rid)}</span>
+                        <span class="rep-fecha">📅 {html_escape(_fecha_corta(rep['Fecha']))}</span></div>
+                    <div class="rep-linea2">Grupo Vía {html_escape(grupo)} · enviado
+                        {html_escape(_fecha_corta(rep.get('FechaCreacion', '')))}</div>
+                    <div class="chips-aprob">{chips}</div>{nota}
+                </div>""",
+            unsafe_allow_html=True,
+        )
+        editable = motivo_bloqueo_correccion(aviso) is None
+        with st.container(key=f"repbtns_{rid}"):
+            c1, c2 = st.columns(2)
+            with c1:
+                st.button("👁 Ver", key=f"ver_rep_{rid}", width="stretch", on_click=_ir_a,
+                          args=("Detalle Reporte",), kwargs={"selected_reporte": rid})
+            with c2:
+                if editable:
+                    st.button("✏️ Editar reporte", key=f"corr_rep_{rid}", width="stretch",
+                              on_click=abrir_correccion, args=(rid,))
+                else:
+                    st.markdown("<div class='rep-bloqueado'>🔒 Aprobado</div>", unsafe_allow_html=True)
 
 def terreno_detalle_reporte():
     app_header("Detalle Reporte", back_page="Mis Reportes")
@@ -4310,8 +4416,12 @@ def terreno_detalle_reporte():
     motivo = motivo_bloqueo_correccion(aviso)
     if motivo:
         st.caption(f"🔒 No se puede corregir: {motivo}.")
-    elif st.button("✏️ Corregir este reporte", key=f"btn_corregir_det_{reporte_id}", width="stretch"):
-        abrir_correccion(reporte_id)
+    else:
+        st.button("✏️ Editar reporte", key=f"btn_corregir_det_{reporte_id}", width="stretch",
+                  on_click=abrir_correccion, args=(reporte_id,))
+    error = st.session_state.pop("mis_reportes_error", None)
+    if error:
+        st.error(error)
     mostrar_detalle_reporte_diario(reporte_id)
 
 # -------------------------
@@ -4355,16 +4465,17 @@ def _fecha_de_texto(valor) -> date:
         return ahora().date()
 
 def abrir_correccion(reporte_id: str):
-    """Carga un reporte ya enviado en el formulario y abre la pantalla de corrección."""
+    """Carga un reporte ya enviado en el formulario y abre la pantalla de edición. Se usa como
+    on_click (igual que _ir_a): la pantalla cambia antes de dibujarse, en una sola ejecución."""
     _invalidar_cache_sheets()  # se corrige sobre lo último guardado, no sobre la caché
     df_rep = _leer_hoja_df("Reportes")
     fila = df_rep[df_rep["ReporteID"].astype(str) == str(reporte_id)] if not df_rep.empty else df_rep
     if fila.empty:
-        st.error("No se encontró el reporte en el histórico.")
+        st.session_state.mis_reportes_error = "No se encontró el reporte en el histórico."
         return
     rep = fila.iloc[0]
     if str(rep.get("Usuario")) != str(st.session_state.usuario):
-        st.error("Solo quien envió el reporte puede corregirlo.")
+        st.session_state.mis_reportes_error = "Solo quien envió el reporte puede editarlo."
         return
 
     def _de(nombre_hoja):
@@ -4428,7 +4539,6 @@ def abrir_correccion(reporte_id: str):
     st.session_state.corr = {"reporte_id": str(reporte_id), "fecha_creacion": _txt(rep.get("FechaCreacion")),
                              "fotos": fotos, "contador": 0, "campos": campos}
     st.session_state.page = "Corregir Reporte"
-    st.rerun()
 
 def _limpiar_widgets_form_reporte():
     """Los widgets de Equipos y Asistencia tienen claves fijas (no por fila): si no se
@@ -4525,7 +4635,7 @@ def guardar_correccion_reporte(grupo_via, fecha_reporte, ubicacion, observacione
         avisos_msg = (" Ojo: no se pudo devolver su aviso a validación; avisa a SACYR que el reporte "
                       "fue corregido.")
     st.session_state.pop(f"docs_historico_{reporte_id}", None)  # el Excel/PDF preparado ya no sirve
-    msg = f"Reporte {reporte_id} corregido ✅ Vuelve a validación de SACYR." + avisos_msg
+    msg = f"Reporte {reporte_id} editado ✅ Vuelve a validación de SACYR." + avisos_msg
     if fotos_respaldo is False:
         msg += " Alguna foto nueva no se pudo respaldar en Google Sheets."
     return {"ok": True, "msg": msg}
@@ -4536,7 +4646,7 @@ def page_corregir_reporte():
         st.session_state.page = "Mis Reportes"
         st.rerun()
     reporte_id = corr["reporte_id"]
-    app_header(f"Corregir {reporte_id}", back_page="Mis Reportes")
+    app_header(f"Editar reporte {reporte_id}", back_page="Mis Reportes")
     perfil_bar()
 
     aviso = aviso_de_reporte(reporte_id)
@@ -4545,7 +4655,7 @@ def page_corregir_reporte():
                                 for c in ("ObsSacyr", "ObsADI", "ObsEFE", "ObsSubcontrato")) if o), "")
         st.warning(f"{'🟨 Observado' if aviso['Estado'] == 'Observado' else '⛔ Rechazado'}"
                    + (f": {obs}" if obs else ""))
-    st.info("Corrige lo que esté malo y presiona **Guardar corrección**. El reporte mantiene su número "
+    st.info("Corrige lo que esté malo y presiona **Guardar cambios**. El reporte mantiene su número "
             "y vuelve a validación desde SACYR.")
 
     campos = corr["campos"]
@@ -4621,8 +4731,8 @@ def page_corregir_reporte():
     st.divider()
     g1, g2 = st.columns(2)
     with g1:
-        if st.button("💾 Guardar corrección", key="btn_guardar_correccion", type="primary", width="stretch"):
-            with st.spinner("Guardando corrección..."):
+        if st.button("💾 Guardar cambios", key="btn_guardar_correccion", type="primary", width="stretch"):
+            with st.spinner("Guardando cambios..."):
                 resultado = guardar_correccion_reporte(grupo_via, fecha_reporte, ubicacion, observaciones,
                                                        quitar, fotos_nuevas)
             if resultado["ok"]:
