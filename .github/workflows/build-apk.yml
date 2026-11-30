@@ -66,7 +66,11 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "apk-v1.0.${{ github.run_number }}" out/*.apk \
+          # Copia con nombre fijo: el login de la web enlaza a
+          # releases/latest/download/GestionVias.apk (siempre la última versión).
+          mkdir -p fijo
+          cp out/GestionVias-v1.0.${{ github.run_number }}.apk fijo/GestionVias.apk
+          gh release create "apk-v1.0.${{ github.run_number }}" out/*.apk fijo/GestionVias.apk \
             --target "${{ github.sha }}" \
             --title "Gestión Vías APK v1.0.${{ github.run_number }}" \
             --notes "APK compilado automáticamente desde ${{ github.ref_name }}." \

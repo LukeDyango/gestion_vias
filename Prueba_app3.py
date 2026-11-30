@@ -43,7 +43,14 @@ from reportlab.lib import colors
 from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
 from reportlab.platypus import SimpleDocTemplate, Table, TableStyle, Paragraph, Spacer, Image as RLImage, Flowable, PageBreak
 
-st.set_page_config(page_title="efe · Trenes & CHILE", page_icon="🚆", layout="centered", initial_sidebar_state="collapsed")
+LOGO_APP_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logo_app.png")
+# Descarga directa del APK: el workflow «Build APK Android» publica en cada Release una copia
+# con nombre fijo, así este enlace baja siempre la última versión.
+URL_DESCARGA_APK = "https://github.com/LukeDyango/gestion_vias/releases/latest/download/GestionVias.apk"
+
+st.set_page_config(page_title="efe · Trenes & CHILE",
+                   page_icon=LOGO_APP_PATH if os.path.exists(LOGO_APP_PATH) else "🚆",
+                   layout="centered", initial_sidebar_state="collapsed")
 
 MOBILE_CSS = """
 <style>
@@ -183,6 +190,13 @@ div.stButton > button, div.stFormSubmitButton > button, div.stDownloadButton > b
 .pie-dev .pie-dev-nombre { font-weight: 700; font-size: 13px; }
 .pie-dev .pie-dev-contacto { font-size: 11.5px; opacity: .9; margin-top: 2px; }
 .pie-dev .pie-dev-contacto a { color: #fff; text-decoration: underline; }
+.st-key-anuncio_apk { margin-top: 18px; padding: 14px; border-radius: 14px;
+    background: linear-gradient(135deg, #EAF3FB 0%, #D6E8F8 100%); border: 1px solid #B9D5F0; }
+.anuncio-apk { display: flex; align-items: center; gap: 12px; }
+.anuncio-apk img { width: 64px; height: 64px; border-radius: 14px; flex: 0 0 64px;
+    box-shadow: 0 2px 6px rgba(11,59,138,.25); }
+.anuncio-apk-titulo { font-weight: 700; font-size: 15px; color: #0B3B8A; }
+.anuncio-apk-texto { font-size: 13px; color: #33476b; margin-top: 2px; line-height: 1.35; }
 /* ---- Componente invisible del historial del navegador (botón Atrás) ---- */
 .st-key-nav_historial_box { position: absolute; height: 0; overflow: hidden; margin: 0; }
 .st-key-btn_footer_whatsapp button {
@@ -3082,7 +3096,48 @@ def render_login():
                 st.session_state.login_form_counter += 1
                 st.error("Usuario o contraseña incorrectos.")
 
+    render_anuncio_apk()
     st.markdown("<div style='text-align:center;opacity:.5;padding-top:10px;'>sacyr</div>", unsafe_allow_html=True)
+
+def _dentro_del_apk() -> bool:
+    """True si la página se abrió desde el APK (su WebView agrega «GestionViasApp/x.y» al
+    User-Agent). El APK además oculta el anuncio por CSS, por si el encabezado no llega."""
+    try:
+        return "GestionViasApp" in str(st.context.headers.get("User-Agent") or "")
+    except Exception:
+        return False
+
+@st.cache_data(show_spinner=False)
+def _logo_b64(px: int = 128) -> str:
+    try:
+        img = PILImage.open(LOGO_APP_PATH)
+        img.thumbnail((px, px))
+        buf = io.BytesIO()
+        img.save(buf, format="PNG", optimize=True)
+        return base64.b64encode(buf.getvalue()).decode("ascii")
+    except Exception:
+        return ""
+
+def render_anuncio_apk():
+    """Anuncio bajo el login para descargar la app Android directamente."""
+    if _dentro_del_apk():
+        return
+    logo = _logo_b64()
+    with st.container(key="anuncio_apk"):
+        st.markdown(
+            f"""<div class="anuncio-apk">
+                    {f'<img src="data:image/png;base64,{logo}" alt="Gestión de Vías">' if logo else ''}
+                    <div>
+                        <div class="anuncio-apk-titulo">📲 Descarga la app para Android</div>
+                        <div class="anuncio-apk-texto">Instala <b>Gestión de Vías</b> en tu celular y entra
+                        directo, sin abrir el navegador.</div>
+                    </div>
+                </div>""",
+            unsafe_allow_html=True,
+        )
+        st.link_button("⬇️ Descargar APK", URL_DESCARGA_APK, type="primary", width="stretch")
+        st.markdown("<div class='anuncio-apk-texto' style='font-size:11.5px;'>Si el celular lo pide, permite "
+                    "instalar apps de esta fuente. Solo para Android.</div>", unsafe_allow_html=True)
 
 # Contenedor fijo al inicio de la página: los componentes invisibles (almacenamiento del
 # navegador e historial Atrás/Adelante) conservan siempre la misma posición y no se recrean.

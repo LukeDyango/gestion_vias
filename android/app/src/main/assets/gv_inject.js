@@ -18,7 +18,8 @@
     '[data-testid="stDecoration"], [data-testid="stStatusWidget"], #MainMenu, [data-testid="stMainMenu"],',
     '[data-testid="stAppDeployButton"], .stDeployButton, footer, [data-testid="manage-app-button"],',
     '[class*="viewerBadge"], [class*="_profileContainer"], [class*="_profilePreview"],',
-    '[data-testid="appCreatorAvatar"], [class*="_terminalButton"]',
+    '[data-testid="appCreatorAvatar"], [class*="_terminalButton"],',
+    '.st-key-anuncio_apk', /* anuncio «Descarga la app» del login: ya se está en la app */
     '{ display: none !important; visibility: hidden !important; }',
     '.gv-full { position: fixed !important; top: 0 !important; left: 0 !important;',
     '  width: 100vw !important; height: 100% !important; border: 0 !important;',

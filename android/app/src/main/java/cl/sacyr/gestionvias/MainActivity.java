@@ -276,7 +276,7 @@ public class MainActivity extends Activity {
         box.setClickable(true);
 
         ImageView logo = new ImageView(this);
-        logo.setImageResource(R.drawable.ic_launcher_foreground);
+        logo.setImageResource(R.drawable.gv_logo);
         box.addView(logo, new LinearLayout.LayoutParams(dp(150), dp(150)));
 
         TextView title = new TextView(this);
