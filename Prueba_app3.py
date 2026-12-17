@@ -172,12 +172,11 @@ div.stButton > button, div.stFormSubmitButton > button, div.stDownloadButton > b
 .chip-espera { background: #FFE8B3; color: #7A5200; }
 .chip-cola { background: #E2E3E5; color: #41464B; }
 .aprob-nota { font-size: 12px; opacity: .85; margin-top: 3px; }
-/* Backlog: «Ver ›» sin partir el texto en letras sueltas y el enlace «↗ Aparte» bajo él */
-[class*="st-key-ver_EFE"] button { white-space: nowrap !important; padding: 0.35rem 0.7rem !important; }
-a.ver-aparte { display: inline-block; margin-top: 2px; padding: 3px 9px; border-radius: 8px; font-size: 12.5px;
-    font-weight: 600; white-space: nowrap; text-decoration: none !important; color: #3D7DD9 !important;
-    border: 1px solid #3D7DD9; }
-a.ver-aparte:hover { background: #3D7DD9; color: #fff !important; }
+/* Backlog: «Ver ›» es un enlace con aspecto de botón (ruedita del mouse = pestaña nueva) */
+a.ver-link { display: inline-block; margin-top: 4px; padding: 6px 14px; border-radius: 8px; font-size: 14px;
+    font-weight: 600; white-space: nowrap; text-decoration: none !important; color: inherit !important;
+    border: 1px solid rgba(128, 128, 128, .45); background: transparent; }
+a.ver-link:hover { border-color: #3D7DD9; color: #3D7DD9 !important; }
 .chip-mal { background: #F8D7DA; color: #842029; }
 
 /* ---- Mis Reportes: tarjetas compactas ---- */
@@ -5249,10 +5248,8 @@ def validador_backlog():
     if st.toggle("Ver solo los que me tocan", key="backlog_solo_mios"):
         df = df[df["AvisoID"].astype(str).isin(ids_por_aprobar)]
     panel_seleccion_backlog(df, ids_por_aprobar, fechas_rep, mes_sel)
-    en_navegador = not _dentro_del_apk()
-    if en_navegador:
-        st.caption("↗ **Aparte** abre el aviso en otra pestaña o ventana, para revisar varios reportes "
-                   "sin perder tu lugar en el Backlog.")
+    if not _dentro_del_apk():
+        st.caption("💡 Para abrir un aviso en otra pestaña: **ruedita del mouse** (o **Ctrl + clic**) sobre «Ver ›».")
     tab1, tab2, tab3 = st.tabs(["Pendientes", "OT Creada", "Cerrados"])
 
     def render_list(filtered_df):
@@ -5275,12 +5272,14 @@ def validador_backlog():
                         render_aviso_row(row)
                     with colB:
                         badge(row["Prioridad"], priority_kind(row["Prioridad"]))
-                        st.button("Ver ›", key=f"ver_{row['AvisoID']}", on_click=_ir_a, args=("Detalle",), kwargs={"selected_aviso": row["AvisoID"]})
-                        if en_navegador:  # dentro del APK no hay ventanas aparte
-                            st.markdown(
-                                f"<a class='ver-aparte' href='?aviso={url_quote(str(row['AvisoID']))}' target='_blank' "
-                                f"rel='noopener' title='Abrir este aviso en una pestaña o ventana aparte'>↗ Aparte</a>",
-                                unsafe_allow_html=True)
+                        # Enlace real (no st.button): clic normal abre el aviso aquí mismo (lo
+                        # atrapa el componente nav_historial, sin recargar); ruedita del mouse o
+                        # Ctrl + clic lo abre en otra pestaña con ?aviso=..., como cualquier enlace.
+                        aviso_id = html_escape(str(row["AvisoID"]))
+                        st.markdown(
+                            f"<a class='ver-link' href='?aviso={url_quote(str(row['AvisoID']))}' data-aviso='{aviso_id}' "
+                            f"target='_self' title='Ruedita del mouse o Ctrl + clic: abrir en otra pestaña'>Ver ›</a>",
+                            unsafe_allow_html=True)
                     if str(row["AvisoID"]) in ids_por_aprobar:
                         acciones_validacion_backlog(str(row["AvisoID"]))
 
@@ -5988,6 +5987,8 @@ def sincronizar_historial_navegador():
     if isinstance(valor, dict) and valor.get("pagina") and valor.get("t") != st.session_state.get("nav_historial_t"):
         st.session_state.nav_historial_t = valor.get("t")
         st.session_state.page = valor["pagina"]
+        if valor.get("aviso"):  # clic en un enlace «Ver ›» del Backlog
+            st.session_state.selected_aviso = str(valor["aviso"])
     # Contenedor fijo al inicio (_caja_componentes): el componente conserva siempre la misma
     # posición y no se vuelve a crear en cada cambio de pantalla (si se recreara, perdería el historial).
     with _caja_componentes:

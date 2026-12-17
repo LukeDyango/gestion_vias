@@ -32,6 +32,27 @@
     enviar("streamlit:setComponentValue", { value: { pagina: pagina, t: Date.now() }, dataType: "json" });
   }
 
+  // Enlaces «Ver ›» del Backlog (<a class="ver-link" href="?aviso=..." data-aviso="...">):
+  // - clic izquierdo normal: se abre el aviso DENTRO de la app, sin recargar la página;
+  // - ruedita del mouse, Ctrl/Cmd/Shift + clic o «Abrir en pestaña nueva»: no se toca, el
+  //   navegador abre la pestaña aparte con ?aviso=... y la app entra directo a ese aviso.
+  function alHacerClic(evento) {
+    const enlace = evento.target && evento.target.closest ? evento.target.closest("a.ver-link") : null;
+    if (!enlace || evento.button !== 0 || evento.ctrlKey || evento.metaKey || evento.shiftKey || evento.altKey) return;
+    evento.preventDefault();
+    evento.stopPropagation();
+    enviar("streamlit:setComponentValue", {
+      value: { pagina: "Detalle", aviso: enlace.getAttribute("data-aviso"), t: Date.now() }, dataType: "json"
+    });
+  }
+  try {
+    if (padre.__navVerLink) padre.document.removeEventListener("click", padre.__navVerLink, true);
+    padre.__navVerLink = alHacerClic;
+    padre.document.addEventListener("click", alHacerClic, true);
+  } catch (e) {
+    // Sin acceso a la ventana principal: el enlace funciona igual, recargando la página.
+  }
+
   window.addEventListener("message", function (evento) {
     const datos = evento.data || {};
     if (datos.type !== "streamlit:render") return;
