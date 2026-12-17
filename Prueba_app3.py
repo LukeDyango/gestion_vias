@@ -5248,8 +5248,6 @@ def validador_backlog():
     if st.toggle("Ver solo los que me tocan", key="backlog_solo_mios"):
         df = df[df["AvisoID"].astype(str).isin(ids_por_aprobar)]
     panel_seleccion_backlog(df, ids_por_aprobar, fechas_rep, mes_sel)
-    if not _dentro_del_apk():
-        st.caption("💡 Para abrir un aviso en otra pestaña: **ruedita del mouse** (o **Ctrl + clic**) sobre «Ver ›».")
     tab1, tab2, tab3 = st.tabs(["Pendientes", "OT Creada", "Cerrados"])
 
     def render_list(filtered_df):
