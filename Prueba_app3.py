@@ -11,6 +11,7 @@ import zipfile
 import re
 from xml.sax.saxutils import escape as xml_escape
 from html import escape as html_escape
+from urllib.parse import quote as url_quote
 import time
 import hmac
 import hashlib
@@ -171,6 +172,12 @@ div.stButton > button, div.stFormSubmitButton > button, div.stDownloadButton > b
 .chip-espera { background: #FFE8B3; color: #7A5200; }
 .chip-cola { background: #E2E3E5; color: #41464B; }
 .aprob-nota { font-size: 12px; opacity: .85; margin-top: 3px; }
+/* Backlog: «Ver ›» sin partir el texto en letras sueltas y el enlace «↗ Aparte» bajo él */
+[class*="st-key-ver_EFE"] button { white-space: nowrap !important; padding: 0.35rem 0.7rem !important; }
+a.ver-aparte { display: inline-block; margin-top: 2px; padding: 3px 9px; border-radius: 8px; font-size: 12.5px;
+    font-weight: 600; white-space: nowrap; text-decoration: none !important; color: #3D7DD9 !important;
+    border: 1px solid #3D7DD9; }
+a.ver-aparte:hover { background: #3D7DD9; color: #fff !important; }
 .chip-mal { background: #F8D7DA; color: #842029; }
 
 /* ---- Mis Reportes: tarjetas compactas ---- */
@@ -1620,6 +1627,82 @@ def _resolver_nombre(item: dict) -> str:
         return item.get("nombre_custom", "").strip() or "Otro"
     return item["nombre"]
 
+# -------------------------
+# Código de control documental (instrucción de Control Documental, dic-2026):
+#   GEP-EJ-MELMAL-3532024-MNT-FMO-001_1 - AAAAMMDD - TIPO
+# protocolo y revisión + fecha + tipo: INF (informe diario con todos los grupos), GR1, GR2,
+# GR3... (Grupo Vía N°), EME (emergencia), INS (inspección), DES (desarme). Es el código que
+# va dentro de los documentos y el nombre de los archivos que se descargan.
+# -------------------------
+CODIGO_PROTOCOLO_MANTENIMIENTO = "GEP-EJ-MELMAL-3532024-MNT-FMO-001_1"
+
+def codigo_documento(fecha, tipo: str) -> str:
+    """Código de un documento de mantenimiento para una fecha ('AAAA-MM-DD' o date) y un tipo."""
+    dia = re.sub(r"\D", "", str(_fecha_desde_serial(fecha) or "")[:10])
+    return f"{CODIGO_PROTOCOLO_MANTENIMIENTO}-{dia}-{tipo}"
+
+def tipo_documento_grupo(grupo_via) -> str:
+    """'01' -> 'GR1' (Grupo Vía N° 1)."""
+    digitos = re.sub(r"\D", "", str(_limpiar_valor(grupo_via)))
+    return f"GR{int(digitos)}" if digitos else "GR"
+
+def codigo_reporte(reporte_id, fecha, grupo_via, df_rep: pd.DataFrame | None = None) -> str:
+    """Código de un Reporte Diario. Si el mismo grupo tiene más de un reporte ese día, desde
+    el segundo se agrega _2, _3... (por orden de ReporteID) para que no se repita el nombre."""
+    base = codigo_documento(fecha, tipo_documento_grupo(grupo_via))
+    try:
+        df_rep = _leer_hoja_df("Reportes") if df_rep is None else df_rep
+    except Exception:
+        return base
+    if df_rep is None or df_rep.empty:
+        return base
+    dia = str(_fecha_desde_serial(fecha) or "")[:10]
+    tipo = tipo_documento_grupo(grupo_via)
+    mismos = sorted(
+        str(r["ReporteID"]) for _, r in df_rep.iterrows()
+        if str(_fecha_desde_serial(r["Fecha"]) or "")[:10] == dia and tipo_documento_grupo(r["GrupoVia"]) == tipo)
+    if str(reporte_id) in mismos and mismos.index(str(reporte_id)) > 0:
+        return f"{base}_{mismos.index(str(reporte_id)) + 1}"
+    return base
+
+def jefe_de_grupo(asistencia, respaldo: str = "—") -> str:
+    """Nombre de quien emite el Reporte Diario: el trabajador con cargo «Jefe de Grupo» en la
+    asistencia (antes se mostraba la cuenta, p.ej. «Grupo Vía 01», que repetía el grupo).
+    Acepta la lista de dicts del reporte o el DataFrame de la hoja Asistencia."""
+    if isinstance(asistencia, pd.DataFrame):
+        asistencia = [{"nombre": r.get("Trabajador"), "cargo": r.get("Cargo"), "estado": r.get("Estado")}
+                      for _, r in asistencia.iterrows()]
+    jefes = [a for a in (asistencia or []) if str(a.get("cargo") or "").strip().lower() == "jefe de grupo"
+             and str(_limpiar_valor(a.get("nombre"))).strip()]
+    presentes = [a for a in jefes if str(a.get("estado") or "") != "No asistió"] or jefes
+    nombres = dict.fromkeys(str(_limpiar_valor(a["nombre"])).strip() for a in presentes)
+    return ", ".join(nombres) or respaldo
+
+AYUDA_TRABAJOS_OBLIGATORIO = "Obligatorio: cada actividad con su cantidad y N° de trabajadores."
+AYUDA_ASISTENCIA_OBLIGATORIO = ("Obligatorio: todos los que trabajaron, incluido el **Jefe de Grupo** (su nombre "
+                                "sale en el PDF como quien emite el reporte).")
+
+def errores_reporte_incompleto(trabajos: list, asistencia: list) -> list:
+    """Regla para emitir (o editar) un Reporte Diario: Trabajos y Asistencia completos.
+    Devuelve la lista de lo que falta (vacía si se puede guardar)."""
+    errores = []
+    if not trabajos:
+        errores.append("Agrega al menos una actividad en **Trabajos**.")
+    for i, t in enumerate(trabajos or [], start=1):
+        faltan = ([] if _num(t.get("cantidad")) > 0 else ["la cantidad"]) + \
+                 ([] if _num(t.get("hombres")) > 0 else ["el N° de trabajadores"])
+        if faltan:
+            errores.append(f"Trabajos → actividad {i} ({t.get('actividad', '')}): falta {' y '.join(faltan)}.")
+    asistieron = [a for a in (asistencia or []) if a.get("estado") == "Asistió"]
+    if not asistencia:
+        errores.append("Completa el **Control de Asistencia** con los trabajadores de la jornada.")
+    elif not asistieron:
+        errores.append("En la **Asistencia** al menos un trabajador debe figurar como «Asistió».")
+    if asistencia and jefe_de_grupo(asistieron, "") == "":
+        errores.append("En la **Asistencia** agrega al Jefe de Grupo (cargo «Jefe de Grupo», «Asistió»): "
+                       "su nombre va en el PDF como quien emite el reporte.")
+    return errores
+
 # Encabezados del resumen "plano" (una fila por actividad; Equipo/Materiales/Fotos-Observación/
 # Asistencia van cada uno en una sola celda, con sus varios valores separados por coma).
 FLAT_HEADERS = [
@@ -1699,11 +1782,12 @@ def _seccion_pdf(titulo: str) -> Table:
     ]))
     return t
 
-def _pie_pagina_pdf(canvas, doc, reporte_id: str):
+def _pie_pagina_pdf(canvas, doc, reporte_id: str, codigo: str = ""):
     canvas.saveState()
     canvas.setFont("Helvetica", 7)
     canvas.setFillColor(colors.HexColor("#8A8F98"))
-    canvas.drawString(1.5 * cm, 0.9 * cm, f"Reporte Diario {reporte_id} · Generado {ahora().strftime('%d-%m-%Y %H:%M')}")
+    canvas.drawString(1.5 * cm, 0.9 * cm, (f"{codigo} · " if codigo else "")
+                      + f"Reporte Diario {reporte_id} · Generado {ahora().strftime('%d-%m-%Y %H:%M')}")
     canvas.drawRightString(A4[0] - 1.5 * cm, 0.9 * cm, f"Página {doc.page}")
     canvas.restoreState()
 
@@ -1718,11 +1802,18 @@ def generar_excel_reporte(resumen: dict) -> bytes:
     material_txt = _texto_materiales(resumen["materiales"])
     fotos_obs_txt = _texto_fotos_obs(resumen["fotos"], resumen["observaciones"])
     asistencia_txt = _texto_asistencia(resumen["asistencia"])
+    codigo = resumen.get("codigo") or codigo_reporte(resumen["reporte_id"], resumen["fecha"], resumen["grupo_via"])
+    jefe = jefe_de_grupo(resumen["asistencia"])
+    wb.properties.title = codigo
 
+    ws.append([f"Código: {codigo}"])
+    ws.append([f"Reporte Diario {resumen['reporte_id']}"])
+    ws["A1"].font = openpyxl.styles.Font(bold=True, color="0B3B8A")
+    ws.append([])
     ws.append(FLAT_HEADERS)
     for t in resumen["trabajos"]:
         _agregar_fila(ws, [
-            resumen["grupo_via"], resumen["usuario"], resumen["fecha"], resumen.get("ubicacion") or "—",
+            resumen["grupo_via"], jefe, resumen["fecha"], resumen.get("ubicacion") or "—",
             t["actividad"], t["collera_desde_id"], t["collera_hasta_id"], t["km_desde"], t["km_hasta"], t["unidad"], t["cantidad"], t["hh"],
             equipo_txt, material_txt, fotos_obs_txt, asistencia_txt,
         ])
@@ -1956,11 +2047,16 @@ def generar_pdf_reporte(resumen: dict) -> bytes:
 
     # Encabezado con color de marca (en vez del título plano de antes)
     estilo_banner = ParagraphStyle("banner_pdf", fontName="Helvetica-Bold", fontSize=14, textColor=colors.white)
-    banner = Table([[Paragraph(f"REPORTE DIARIO — {resumen['reporte_id']}", estilo_banner)]], colWidths=[PDF_ANCHO_UTIL])
+    estilo_codigo = ParagraphStyle("codigo_pdf", fontName="Helvetica", fontSize=8.5, textColor=colors.HexColor("#C9D6F0"))
+    codigo = resumen.get("codigo") or codigo_reporte(resumen["reporte_id"], resumen["fecha"], resumen["grupo_via"])
+    banner = Table([[Paragraph(f"REPORTE DIARIO — {resumen['reporte_id']}", estilo_banner)],
+                    [Paragraph(f"Código: {xml_escape(codigo)}", estilo_codigo)]], colWidths=[PDF_ANCHO_UTIL])
     banner.setStyle(TableStyle([
         ("BACKGROUND", (0, 0), (-1, -1), colors.HexColor("#0B3B8A")),
-        ("TOPPADDING", (0, 0), (-1, -1), 10),
-        ("BOTTOMPADDING", (0, 0), (-1, -1), 10),
+        ("TOPPADDING", (0, 0), (-1, 0), 10),
+        ("BOTTOMPADDING", (0, 0), (-1, 0), 5),
+        ("TOPPADDING", (0, 1), (-1, 1), 2),
+        ("BOTTOMPADDING", (0, 1), (-1, 1), 10),
         ("LEFTPADDING", (0, 0), (-1, -1), 12),
     ]))
     el.append(banner)
@@ -1973,7 +2069,7 @@ def generar_pdf_reporte(resumen: dict) -> bytes:
     info_data = [
         [Paragraph("Grupo Vía", estilo_etiqueta), Paragraph(xml_escape(str(resumen["grupo_via"])), estilo_valor),
          Paragraph("Fecha", estilo_etiqueta), Paragraph(xml_escape(str(resumen["fecha"])), estilo_valor)],
-        [Paragraph("Jefe de Grupo", estilo_etiqueta), Paragraph(xml_escape(str(resumen["usuario"])), estilo_valor),
+        [Paragraph("Jefe de Grupo", estilo_etiqueta), Paragraph(xml_escape(jefe_de_grupo(resumen["asistencia"])), estilo_valor),
          Paragraph("Jornada", estilo_etiqueta), Paragraph(f"{resumen['horas_dia']} h/trabajador", estilo_valor)],
         [Paragraph("Ubicación", estilo_etiqueta), Paragraph(xml_escape(str(resumen.get("ubicacion") or "—")), estilo_valor), "", ""],
     ]
@@ -2059,7 +2155,8 @@ def generar_pdf_reporte(resumen: dict) -> bytes:
             except Exception:
                 el.append(Paragraph(xml_escape(f"(No se pudo incrustar: {nombre})"), styles["Normal"]))
 
-    pie_pagina = lambda c, d: _pie_pagina_pdf(c, d, resumen["reporte_id"])
+    pie_pagina = lambda c, d: _pie_pagina_pdf(c, d, resumen["reporte_id"], codigo)
+    doc.title = codigo  # título del PDF (propiedades del documento)
     doc.build(el, onFirstPage=pie_pagina, onLaterPages=pie_pagina)
     return buf.getvalue()
 
@@ -2205,8 +2302,9 @@ def _filas_respaldo_plano(anio=None, mes=None, ids=None) -> list:
         if isinstance(obs, str) and obs.strip():
             partes_fo.append(f"Obs: {obs}")
         fotos_obs_txt = " | ".join(partes_fo) or "—"
+        asistencia_rep = df_asi[df_asi["ReporteID"] == rid]
         asistencia_txt = ", ".join(
-            f"{r['Trabajador']} ({r['Cargo']}) - {r['Estado']}" for _, r in df_asi[df_asi["ReporteID"] == rid].iterrows()
+            f"{r['Trabajador']} ({r['Cargo']}) - {r['Estado']}" for _, r in asistencia_rep.iterrows()
         ) or "—"
 
         ubicacion = rep.get("Ubicacion")
@@ -2214,7 +2312,7 @@ def _filas_respaldo_plano(anio=None, mes=None, ids=None) -> list:
 
         for _, t in trabajos_rep.iterrows():
             filas.append([
-                rep["GrupoVia"], rep["Usuario"], rep["Fecha"], ubicacion_txt,
+                rep["GrupoVia"], jefe_de_grupo(asistencia_rep), rep["Fecha"], ubicacion_txt,
                 t["Actividad"], t.get("ColleraDesdeID", ""), t.get("ColleraHastaID", ""), t["KmDesde"], t["KmHasta"], t["Unidad"], t["Cantidad"], t["HH"],
                 equipo_txt, material_txt, fotos_obs_txt, asistencia_txt,
             ])
@@ -2253,7 +2351,7 @@ def boton_excel_tablas(etiqueta: str, tablas: dict, nombre_archivo: str, clave: 
                        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                        key=clave, width="stretch", on_click="ignore")
 
-def _construir_respaldo_excel(anio=None, mes=None, con_extras: bool = True, ids=None) -> bytes | None:
+def _construir_respaldo_excel(anio=None, mes=None, con_extras: bool = True, ids=None, codigo: str | None = None) -> bytes | None:
     filas = _filas_respaldo_plano(anio, mes, ids)
     if not filas:
         return None
@@ -2262,6 +2360,12 @@ def _construir_respaldo_excel(anio=None, mes=None, con_extras: bool = True, ids=
     wb = openpyxl.Workbook()
     ws = wb.active
     ws.title = "Resumen"
+    if codigo:  # informe diario (INF): el código de control documental va arriba
+        wb.properties.title = codigo
+        ws.append([f"Código: {codigo}"])
+        ws["A1"].font = openpyxl.styles.Font(bold=True, color="0B3B8A")
+        ws.append([])
+    fila_encabezado = ws.max_row + 1 if codigo else 1
     ws.append(FLAT_HEADERS)
     for fila in filas:
         _agregar_fila(ws, fila)
@@ -2270,8 +2374,8 @@ def _construir_respaldo_excel(anio=None, mes=None, con_extras: bool = True, ids=
     # Aprobaciones de SACYR y ADI de cada reporte del período (para el Estado de Pago).
     _hoja_encabezada(wb, "Aprobaciones", ["Reporte", "Fecha", "Grupo Vía", "SACYR", "ADI (ITO)"],
                      _filas_aprobaciones_periodo(reportes_del_mes(anio, mes, ids)), [12, 12, 10, 45, 45])
-    ws.auto_filter.ref = ws.dimensions
-    ws.freeze_panes = "A2"
+    ws.auto_filter.ref = f"A{fila_encabezado}:{get_column_letter(len(FLAT_HEADERS))}{ws.max_row}"
+    ws.freeze_panes = f"A{fila_encabezado + 1}"
 
     if con_extras:
         # Inspecciones de colleras, en el formato del Excel de control (filtradas por mes si corresponde).
@@ -2304,14 +2408,14 @@ def _construir_respaldo_excel(anio=None, mes=None, con_extras: bool = True, ids=
     wb.save(buf)
     return buf.getvalue()
 
-def generar_respaldo_plano(anio=None, mes=None, ids=None) -> bytes | None:
+def generar_respaldo_plano(anio=None, mes=None, ids=None, codigo: str | None = None) -> bytes | None:
     """Resumen legible del histórico en Excel (todo, o solo un mes según la Fecha del
     reporte). El libro maestro sigue normalizado en hojas separadas para Power BI; esto es una
     vista aparte para leer rápido. Se valida antes de entregarlo: si sale inválido, se
     regenera sin las hojas de durmientes y OTs."""
     for con_extras in (True, False):
         try:
-            datos = _construir_respaldo_excel(anio, mes, con_extras, ids)
+            datos = _construir_respaldo_excel(anio, mes, con_extras, ids, codigo)
         except Exception as error:
             print(f"[ERROR Excel histórico] extras={con_extras}: {type(error).__name__}: {error}", flush=True)
             continue
@@ -2319,15 +2423,19 @@ def generar_respaldo_plano(anio=None, mes=None, ids=None) -> bytes | None:
             return datos
     raise RuntimeError("No se pudo generar un Excel válido del histórico.")
 
-def generar_respaldo_pdf(anio=None, mes=None, ids=None) -> bytes | None:
+def generar_respaldo_pdf(anio=None, mes=None, ids=None, codigo: str | None = None) -> bytes | None:
     """Misma información que generar_respaldo_plano() pero en PDF (apaisado, para que
     quepan las 16 columnas), organizada por fecha y, dentro de cada fecha, por cuadrilla
-    (Grupo Vía), más la tabla de aprobaciones de SACYR y ADI al final."""
+    (Grupo Vía), más la tabla de aprobaciones de SACYR y ADI al final. Con `codigo` es el
+    informe diario (INF) de un día: el código va bajo el título y en el pie de página."""
     filas = _filas_respaldo_plano(anio, mes, ids)
     if not filas:
         return None
     clave = _clave_mes(anio, mes)
     titulo = f"REPORTES DIARIOS — {nombre_mes(clave).upper()}" if clave else "RESPALDO HISTÓRICO — REPORTES DIARIOS"
+    if codigo:
+        dia = str(_fecha_desde_serial(filas[0][2]) or "")[:10]
+        titulo = f"INFORME DIARIO — {dia[8:10]}-{dia[5:7]}-{dia[:4]}" if len(dia) == 10 else "INFORME DIARIO"
 
     ancho_pagina = landscape(A4)
     ancho_util = ancho_pagina[0] - 2.4 * cm
@@ -2349,6 +2457,9 @@ def generar_respaldo_pdf(anio=None, mes=None, ids=None) -> bytes | None:
     el = [
         banner,
         Spacer(1, 8),
+        *([Paragraph(f"<b>Código:</b> {xml_escape(codigo)}", ParagraphStyle(
+            "cod_resp", fontName="Helvetica", fontSize=9, textColor=colors.HexColor("#0B3B8A"))), Spacer(1, 3)]
+          if codigo else []),
         Paragraph(f"{len(filas)} actividades registradas · Generado {ahora().strftime('%d-%m-%Y %H:%M')}", estilo_sub),
         Spacer(1, 6),
     ]
@@ -2375,10 +2486,13 @@ def generar_respaldo_pdf(anio=None, mes=None, ids=None) -> bytes | None:
         c.saveState()
         c.setFont("Helvetica", 7)
         c.setFillColor(colors.HexColor("#8A8F98"))
-        c.drawString(1.2 * cm, 0.9 * cm, f"{nombre_mes(clave) if clave else 'Respaldo histórico'} · Generado {ahora().strftime('%d-%m-%Y %H:%M')}")
+        c.drawString(1.2 * cm, 0.9 * cm, (codigo or (nombre_mes(clave) if clave else 'Respaldo histórico'))
+                     + f" · Generado {ahora().strftime('%d-%m-%Y %H:%M')}")
         c.drawRightString(ancho_pagina[0] - 1.2 * cm, 0.9 * cm, f"Página {d.page}")
         c.restoreState()
 
+    if codigo:
+        doc.title = codigo
     doc.build(el, onFirstPage=_pie, onLaterPages=_pie)
     return buf.getvalue()
 
@@ -2403,13 +2517,16 @@ def generar_respaldo_fotos_zip(anio=None, mes=None, ids=None) -> bytes | None:
                 n += 1
     return buf.getvalue() if n else None
 
-def preparar_paquete_respaldo(anio=None, mes=None, ids=None) -> dict:
+def preparar_paquete_respaldo(anio=None, mes=None, ids=None, codigo: str | None = None) -> dict:
     """Excel, PDF y ZIP de fotos del período o de los reportes `ids`. Cada archivo se genera
     por separado: si uno falla (p.ej. el Excel con muchos reportes) los otros se entregan igual
-    y el motivo queda en «errores», en vez de que el botón desaparezca sin explicación."""
+    y el motivo queda en «errores», en vez de que el botón desaparezca sin explicación.
+    `codigo`: código de control documental del informe diario (INF), va dentro del Excel y PDF."""
     paquete = {"excel": None, "pdf": None, "zip": None, "errores": []}
-    for clave, nombre, generador in (("excel", "Excel", generar_respaldo_plano), ("pdf", "PDF", generar_respaldo_pdf),
-                                     ("zip", "Fotos", generar_respaldo_fotos_zip)):
+    for clave, nombre, generador in (
+            ("excel", "Excel", lambda a, m, i: generar_respaldo_plano(a, m, i, codigo)),
+            ("pdf", "PDF", lambda a, m, i: generar_respaldo_pdf(a, m, i, codigo)),
+            ("zip", "Fotos", generar_respaldo_fotos_zip)):
         try:
             paquete[clave] = generador(anio, mes, ids)
         except Exception as error:
@@ -2497,6 +2614,7 @@ def resumen_desde_historico(reporte_id: str) -> dict | None:
         "aprobaciones": aprobaciones_de_reporte(str(reporte_id)),
         "colleras": colleras_desde_inspecciones(inspecciones_filtradas(fecha, str(_txt(rep["Usuario"])), str(reporte_id))),
         "total_hh": sum(t["hh"] for t in trabajos),
+        "codigo": codigo_reporte(reporte_id, fecha, rep["GrupoVia"], df_rep),
     }
 
 def mostrar_detalle_reporte_diario(reporte_id: str):
@@ -2518,7 +2636,11 @@ def mostrar_detalle_reporte_diario(reporte_id: str):
         return
     rep = fila_rep.iloc[0]
 
-    st.caption(f"📄 Reporte {reporte_id} · Grupo Vía {rep['GrupoVia']} · {rep['Fecha']} · Jefe de Grupo: {rep['Usuario']}")
+    codigo = codigo_reporte(reporte_id, rep["Fecha"], rep["GrupoVia"], df_rep)
+    st.caption(f"📄 Reporte {reporte_id} · Grupo Vía {rep['GrupoVia']} · {rep['Fecha']} · "
+               f"Jefe de Grupo: {jefe_de_grupo(df_asi[df_asi['ReporteID'] == reporte_id])} · "
+               f"enviado desde la cuenta {rep['Usuario']}")
+    st.caption(f"🗂️ Código: {codigo}")
     ubicacion = rep.get("Ubicacion")
     if isinstance(ubicacion, str) and ubicacion.strip():
         st.caption(f"📍 Ubicación: {ubicacion}")
@@ -2613,14 +2735,14 @@ def mostrar_detalle_reporte_diario(reporte_id: str):
         with d1:
             if docs["excel"]:
                 st.download_button(
-                    "⬇️ Excel", data=docs["excel"], file_name=f"Reporte_{reporte_id}.xlsx",
+                    "⬇️ Excel", data=docs["excel"], file_name=f"{codigo}.xlsx",
                     mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                     key=f"btn_dl_excel_{reporte_id}", width="stretch", on_click="ignore",
                 )
         with d2:
             if docs["pdf"]:
                 st.download_button(
-                    "⬇️ PDF", data=docs["pdf"], file_name=f"Reporte_{reporte_id}.pdf", mime="application/pdf",
+                    "⬇️ PDF", data=docs["pdf"], file_name=f"{codigo}.pdf", mime="application/pdf",
                     key=f"btn_dl_pdf_{reporte_id}", width="stretch", on_click="ignore",
                 )
 
@@ -3167,8 +3289,19 @@ procesar_almacen_local()
 if st.session_state.perfil is None:
     with _caja_componentes:
         sincronizar_almacen_local()
+    if st.query_params.get("aviso"):
+        st.info(f"🔗 Ingresa para abrir el aviso {st.query_params.get('aviso')}.")
     render_login()
     st.stop()
+
+# Enlace «↗ Aparte» del Backlog (?aviso=EFE-xxxxx): la pestaña nueva entra con la sesión
+# recordada y abre directo ese aviso. Se usa una sola vez y se quita de la URL.
+_aviso_del_enlace = st.query_params.get("aviso")
+if _aviso_del_enlace:
+    del st.query_params["aviso"]
+    if st.session_state.perfil in ROLES_VALIDADORES:
+        st.session_state.selected_aviso = str(_aviso_del_enlace)
+        st.session_state.page = "Detalle"
 
 # -------------------------
 # Pantalla: Crear Aviso (común a todos los perfiles)
@@ -3953,8 +4086,10 @@ def texto_resumen_reporte(resumen: dict) -> str:
 
 def guardar_reporte(grupo_via, fecha_reporte, ubicacion, observaciones, fotos_subidas):
     trabajos = st.session_state.reporte_trabajos
-    if not trabajos:
-        return {"ok": False, "msg": "Agrega al menos una actividad en la sección Trabajos antes de guardar."}
+    errores = errores_reporte_incompleto(trabajos, st.session_state.reporte_asistencia)
+    if errores:
+        return {"ok": False, "msg": "**Falta completar el reporte antes de guardarlo:**\n\n"
+                                    + "\n".join(f"- {e}" for e in errores)}
 
     try:
         reporte_id = next_reporte_id()
@@ -4008,6 +4143,7 @@ def guardar_reporte(grupo_via, fecha_reporte, ubicacion, observaciones, fotos_su
         "fotos_respaldo": fotos_respaldo,
         "colleras": colleras_del_dia,
         "total_hh": sum(t["hh"] for t in trabajos_calc),
+        "codigo": codigo_reporte(reporte_id, fecha_str, grupo_via),
     }
 
     resumen_texto = texto_resumen_reporte(resumen)
@@ -4051,6 +4187,7 @@ def page_generar_reporte():
 
     st.divider()
     st.markdown("#### 🛠️ Trabajos")
+    st.caption(AYUDA_TRABAJOS_OBLIGATORIO)
     render_trabajos_section()
     if st.button("➕ Agregar actividad", key="btn_add_trabajo"):
         st.session_state.reporte_trabajos.append(new_trabajo_row())
@@ -4092,6 +4229,7 @@ def page_generar_reporte():
 
     st.divider()
     st.markdown("#### 👷 Control de Asistencia")
+    st.caption(AYUDA_ASISTENCIA_OBLIGATORIO)
     render_asistencia_section()
 
     st.divider()
@@ -4111,11 +4249,12 @@ def render_boton_compartir_excel(excel_bytes: bytes, reporte_id: str, resumen: d
     """Boton que abre el panel nativo de 'Compartir' del celular (Correo, Gmail, WhatsApp, etc.)
     con el Excel del reporte ya adjunto. No requiere configurar ningun correo ni servidor propio."""
     b64 = base64.b64encode(excel_bytes).decode("utf-8")
-    file_name = f"Reporte_{reporte_id}.xlsx"
-    asunto = f"Reporte Diario {reporte_id} - Grupo Via {resumen['grupo_via']} - {resumen['fecha']}"
+    codigo = resumen.get("codigo") or f"Reporte_{reporte_id}"
+    file_name = f"{codigo}.xlsx"
+    asunto = f"{codigo} - Reporte Diario {reporte_id} - Grupo Via {resumen['grupo_via']} - {resumen['fecha']}"
     cuerpo = (
-        f"Se adjunta el Reporte Diario {reporte_id} del Grupo Via {resumen['grupo_via']}, "
-        f"correspondiente al {resumen['fecha']}, generado por {resumen['usuario']}."
+        f"Se adjunta el Reporte Diario {reporte_id} ({codigo}) del Grupo Via {resumen['grupo_via']}, "
+        f"correspondiente al {resumen['fecha']}, emitido por {jefe_de_grupo(resumen['asistencia'], resumen['usuario'])}."
     )
 
     html_template = """
@@ -4197,7 +4336,10 @@ def page_reporte_guardado():
         st.metric("Equipos", len(resumen["equipos"]))
         st.metric("Asistencia", len(resumen["asistencia"]))
         st.metric("HH totales", f"{resumen['total_hh']:.0f}")
-    st.caption(f"Grupo Vía {resumen['grupo_via']} · {resumen['fecha']} · Reportado por {resumen['usuario']}")
+    codigo = resumen.get("codigo") or f"Reporte_{resumen['reporte_id']}"
+    st.caption(f"Grupo Vía {resumen['grupo_via']} · {resumen['fecha']} · "
+               f"Jefe de Grupo: {jefe_de_grupo(resumen['asistencia'], resumen['usuario'])}")
+    st.caption(f"🗂️ Código: {codigo}")
     if resumen.get("fotos_respaldo") is False:
         st.warning(
             "El reporte quedó guardado, pero alguna foto no se pudo respaldar en Google Sheets. "
@@ -4214,14 +4356,14 @@ def page_reporte_guardado():
         with dl1:
             st.download_button(
                 "⬇️ Descargar Excel", data=st.session_state.last_reporte_excel,
-                file_name=f"Reporte_{resumen['reporte_id']}.xlsx",
+                file_name=f"{codigo}.xlsx",
                 mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                 key="btn_descargar_excel", width="stretch", on_click="ignore",
             )
         with dl2:
             st.download_button(
                 "⬇️ Descargar PDF", data=st.session_state.last_reporte_pdf,
-                file_name=f"Reporte_{resumen['reporte_id']}.pdf", mime="application/pdf",
+                file_name=f"{codigo}.pdf", mime="application/pdf",
                 key="btn_descargar_pdf", width="stretch", on_click="ignore",
             )
 
@@ -4567,8 +4709,10 @@ def guardar_correccion_reporte(grupo_via, fecha_reporte, ubicacion, observacione
     corr = st.session_state.corr
     reporte_id = corr["reporte_id"]
     trabajos = st.session_state.reporte_trabajos
-    if not trabajos:
-        return {"ok": False, "msg": "El reporte debe tener al menos una actividad en Trabajos."}
+    errores = errores_reporte_incompleto(trabajos, st.session_state.reporte_asistencia)
+    if errores:
+        return {"ok": False, "msg": "**Falta completar el reporte antes de guardar los cambios:**\n\n"
+                                    + "\n".join(f"- {e}" for e in errores)}
     # SACYR pudo aprobarlo mientras se corregía: se revisa con los avisos recién leídos.
     try:
         avisos_frescos = load_avisos(fresco=True)
@@ -4678,6 +4822,7 @@ def page_corregir_reporte():
 
     st.divider()
     st.markdown("#### 🛠️ Trabajos")
+    st.caption(AYUDA_TRABAJOS_OBLIGATORIO)
     render_trabajos_section()
     if st.button("➕ Agregar actividad", key="btn_add_trabajo_corr"):
         st.session_state.reporte_trabajos.append(new_trabajo_row())
@@ -4726,6 +4871,7 @@ def page_corregir_reporte():
 
     st.divider()
     st.markdown("#### 👷 Control de Asistencia")
+    st.caption(AYUDA_ASISTENCIA_OBLIGATORIO)
     render_asistencia_section()
 
     st.divider()
@@ -5033,12 +5179,19 @@ def panel_seleccion_backlog(df: pd.DataFrame, ids_por_aprobar: set, fechas_rep: 
                             else:
                                 _validar_lote(accion, comentario.strip())
     if reportes:
-        etiqueta = f"seleccion_{len(reportes)}_reportes"
+        # Reportes de UN mismo día = Informe Diario (INF) con su código de control documental
+        # como nombre de archivo; si son de varios días, nombre genérico de la selección.
+        dias = {str(_fecha_desde_serial(fechas_rep.get(r)) or "")[:10] for r in reportes}
+        codigo_inf = codigo_documento(dias.pop(), "INF") if len(dias) == 1 and "" not in dias else None
+        etiqueta = codigo_inf or f"seleccion_{len(reportes)}_reportes"
+        if codigo_inf:
+            st.caption(f"📄 Informe diario: se descargará como **{codigo_inf}**")
         if st.button(f"📦 Preparar descarga de {len(reportes)} reporte(s)", key="btn_preparar_seleccion", width="stretch"):
             with st.spinner("Generando Excel, PDF y fotos..."):
                 st.session_state.descarga_seleccion = {
-                    "reportes": reportes, **preparar_paquete_respaldo(ids=reportes),
-                    "archivos": (f"{etiqueta}.xlsx", f"{etiqueta}.pdf", f"fotos_{etiqueta}.zip"),
+                    "reportes": reportes, **preparar_paquete_respaldo(ids=reportes, codigo=codigo_inf),
+                    "archivos": (f"{etiqueta}.xlsx", f"{etiqueta}.pdf",
+                                 f"{etiqueta}_fotos.zip" if codigo_inf else f"fotos_{etiqueta}.zip"),
                 }
         paquete = st.session_state.get("descarga_seleccion")
         if paquete and paquete["reportes"] == reportes:
@@ -5096,6 +5249,10 @@ def validador_backlog():
     if st.toggle("Ver solo los que me tocan", key="backlog_solo_mios"):
         df = df[df["AvisoID"].astype(str).isin(ids_por_aprobar)]
     panel_seleccion_backlog(df, ids_por_aprobar, fechas_rep, mes_sel)
+    en_navegador = not _dentro_del_apk()
+    if en_navegador:
+        st.caption("↗ **Aparte** abre el aviso en otra pestaña o ventana, para revisar varios reportes "
+                   "sin perder tu lugar en el Backlog.")
     tab1, tab2, tab3 = st.tabs(["Pendientes", "OT Creada", "Cerrados"])
 
     def render_list(filtered_df):
@@ -5111,7 +5268,7 @@ def validador_backlog():
             # dejaba la pantalla con cientos de avisos seguidos y no se notaba la agrupación.
             with st.expander(titulo, expanded=(i == 0)):
                 for _, row in del_mes.iterrows():
-                    colS, colA, colB = st.columns([0.6, 5, 1])
+                    colS, colA, colB = st.columns([0.6, 5, 1.3])
                     with colS:
                         st.checkbox("Seleccionar", key=f"sel_{row['AvisoID']}", label_visibility="collapsed")
                     with colA:
@@ -5119,6 +5276,11 @@ def validador_backlog():
                     with colB:
                         badge(row["Prioridad"], priority_kind(row["Prioridad"]))
                         st.button("Ver ›", key=f"ver_{row['AvisoID']}", on_click=_ir_a, args=("Detalle",), kwargs={"selected_aviso": row["AvisoID"]})
+                        if en_navegador:  # dentro del APK no hay ventanas aparte
+                            st.markdown(
+                                f"<a class='ver-aparte' href='?aviso={url_quote(str(row['AvisoID']))}' target='_blank' "
+                                f"rel='noopener' title='Abrir este aviso en una pestaña o ventana aparte'>↗ Aparte</a>",
+                                unsafe_allow_html=True)
                     if str(row["AvisoID"]) in ids_por_aprobar:
                         acciones_validacion_backlog(str(row["AvisoID"]))
 
